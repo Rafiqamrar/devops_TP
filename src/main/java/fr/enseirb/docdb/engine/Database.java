@@ -1,6 +1,8 @@
 package fr.enseirb.docdb.engine;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
+import fr.enseirb.docdb.engine.partition.PartitionStrategy;
+import fr.enseirb.docdb.engine.partition.PartitionedCollection;
 
 import java.nio.file.Path;
 import java.util.Map;
@@ -12,7 +14,8 @@ import java.util.regex.Pattern;
  * <pre>
  * DATA_DIR/
  *   collections/
- *     posts/data.jsonl
+ *     posts/data.jsonl            collection simple (un fichier)
+ *     posts8/meta.json, p00/ …    collection partitionnée (un dossier par partition)
  * </pre>
  * Les collections sont ouvertes à la demande, puis gardées ouvertes jusqu'à {@link #close()}.
  */
@@ -26,7 +29,7 @@ public final class Database implements AutoCloseable {
     private final Path dataDir;
     private final StoreOptions options;
     private final ObjectMapper mapper = new ObjectMapper();
-    private final Map<String, FileDocumentStore> collections = new ConcurrentHashMap<>();
+    private final Map<String, DocumentStore> collections = new ConcurrentHashMap<>();
     private volatile boolean closed;
 
     public Database(Path dataDir, StoreOptions options) {
@@ -55,18 +58,34 @@ public final class Database implements AutoCloseable {
         return dataDir.resolve("collections").resolve(name);
     }
 
+    /** Ouvre une collection : partitionnée si son {@code meta.json} le dit, sinon un seul fichier (créé s'il manque). */
     public DocumentStore collection(String name) {
         if (closed) {
             throw new DocDbException("base fermée");
         }
         Path dir = collectionDir(name);
-        return collections.computeIfAbsent(name, n -> FileDocumentStore.open(n, dir, options, mapper));
+        return collections.computeIfAbsent(name, n -> PartitionedCollection.isPartitioned(dir)
+                ? PartitionedCollection.open(n, dir, options, mapper)
+                : FileDocumentStore.open(n, dir, options, mapper));
+    }
+
+    /** Crée une collection partitionnée vide. Refuse un nom déjà utilisé. */
+    public PartitionedCollection createPartitioned(String name, PartitionStrategy strategy) {
+        if (closed) {
+            throw new DocDbException("base fermée");
+        }
+        if (collections.containsKey(name)) {
+            throw new IllegalArgumentException("la collection " + name + " existe déjà");
+        }
+        PartitionedCollection created = PartitionedCollection.create(name, collectionDir(name), strategy, options, mapper);
+        collections.put(name, created);
+        return created;
     }
 
     @Override
     public void close() {
         closed = true;
-        collections.values().forEach(FileDocumentStore::close);
+        collections.values().forEach(DocumentStore::close);
         collections.clear();
     }
 }

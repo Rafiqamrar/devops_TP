@@ -464,7 +464,7 @@ public final class IndexManager implements Closeable {
         return Filter.sameValue(actual, value);
     }
 
-    private static void validateField(String field) {
+    public static void validateField(String field) {
         if (!FIELD.matcher(field).matches() || field.getBytes(StandardCharsets.UTF_8).length > SortedIndexFile.FIELD_BYTES) {
             throw new IllegalArgumentException("nom de champ invalide pour un index : '" + field
                     + "' (lettres, chiffres, _ et -, notation pointée, 32 octets max)");

@@ -22,6 +22,12 @@ import fr.enseirb.docdb.engine.QueryStats;
 import fr.enseirb.docdb.engine.Result;
 import fr.enseirb.docdb.engine.StoreOptions;
 import fr.enseirb.docdb.engine.WriteStats;
+import fr.enseirb.docdb.engine.partition.HashStrategy;
+import fr.enseirb.docdb.engine.partition.PartitionInfo;
+import fr.enseirb.docdb.engine.partition.PartitionStrategy;
+import fr.enseirb.docdb.engine.partition.PartitionedCollection;
+import fr.enseirb.docdb.engine.partition.RangeStrategy;
+import fr.enseirb.docdb.engine.partition.ValueStrategy;
 
 import java.io.IOException;
 import java.io.PrintStream;
@@ -65,6 +71,9 @@ public final class DocDbCli {
               drop-index   <collection> <champ>           supprime un index secondaire
               indexes      <collection>                   liste les index
               reindex      <collection>                   reconstruit tous les index depuis data.jsonl
+              create-collection <collection> --partition-key <champ> [--strategy hash|range|value]
+                                [--partitions N] [--bounds b1,b2,…]   crée une collection partitionnée vide
+              partitions   <collection>                   répartition des documents entre les partitions
               gen-posts <Posts.xml> [--rows N]            génère un Posts.xml synthétique (défaut 59000 lignes)
               serve                                       démarre le serveur Spring Boot
 
@@ -74,7 +83,9 @@ public final class DocDbCli {
               --hint <champ>     force l'index de ce champ (get, find)
               --explain          affiche le plan d'exécution au lieu des documents (get, find)
               --quiet            n'affiche que la ligne de mesure (get, find)
+              --repeat N         exécute la requête N fois dans la même JVM (mesure « à chaud ») (get, find)
               --unique           index unique (create-index)
+              --partition-key, --strategy (défaut hash), --partitions (défaut 8), --bounds   (create-collection)
               --fsync always|batch   durabilité des écritures (défaut always)
 
             Environnement : DATA_DIR (défaut ./data)
@@ -82,6 +93,7 @@ public final class DocDbCli {
               java -jar target/docdb.jar insert posts '{"_id":"1","Title":"Hello","Score":3}'
               java -jar target/docdb.jar create-index posts Score
               java -jar target/docdb.jar find posts '{"Score":{"$gt":100}}' --explain
+              java -jar target/docdb.jar create-collection posts8 --partition-key OwnerUserId --partitions 8
             """;
 
     private final Path dataDir;
@@ -104,7 +116,8 @@ public final class DocDbCli {
 
     /** Options extraites de la ligne de commande ; le reste est positionnel. */
     private record Args(List<String> positional, FsyncMode fsync, int limit, int rows, boolean help,
-                        boolean unique, boolean collscan, String hint, boolean explain, boolean quiet) {
+                        boolean unique, boolean collscan, String hint, boolean explain, boolean quiet,
+                        String partitionKey, String strategy, int partitions, String bounds, int repeat) {
 
         static Args parse(String[] raw) {
             List<String> positional = new ArrayList<>();
@@ -117,6 +130,11 @@ public final class DocDbCli {
             String hint = null;
             boolean explain = false;
             boolean quiet = false;
+            String partitionKey = null;
+            String strategy = "hash";
+            int partitions = 8;
+            String bounds = null;
+            int repeat = 1;
             for (int i = 0; i < raw.length; i++) {
                 String arg = raw[i];
                 String name = arg.contains("=") && arg.startsWith("--") ? arg.substring(0, arg.indexOf('=')) : arg;
@@ -126,7 +144,8 @@ public final class DocDbCli {
                     case "--collscan" -> collscan = true;
                     case "--explain" -> explain = true;
                     case "--quiet" -> quiet = true;
-                    case "--fsync", "--limit", "--rows", "--hint" -> {
+                    case "--fsync", "--limit", "--rows", "--hint", "--partition-key", "--strategy", "--partitions", "--bounds",
+                         "--repeat" -> {
                         String value;
                         if (arg.contains("=")) {
                             value = arg.substring(arg.indexOf('=') + 1);
@@ -139,6 +158,11 @@ public final class DocDbCli {
                             case "--fsync" -> fsync = FsyncMode.parse(value);
                             case "--limit" -> limit = parseInt(name, value);
                             case "--hint" -> hint = value;
+                            case "--partition-key" -> partitionKey = value;
+                            case "--strategy" -> strategy = value;
+                            case "--partitions" -> partitions = parseInt(name, value);
+                            case "--bounds" -> bounds = value;
+                            case "--repeat" -> repeat = parseInt(name, value);
                             default -> rows = parseInt(name, value);
                         }
                     }
@@ -153,7 +177,8 @@ public final class DocDbCli {
             if (collscan && hint != null) {
                 throw new UsageException("--collscan et --hint s'excluent");
             }
-            return new Args(List.copyOf(positional), fsync, limit, rows, help, unique, collscan, hint, explain, quiet);
+            return new Args(List.copyOf(positional), fsync, limit, rows, help, unique, collscan, hint, explain, quiet,
+                    partitionKey, strategy, partitions, bounds, repeat);
         }
 
         private static int parseInt(String option, String value) {
@@ -230,6 +255,8 @@ public final class DocDbCli {
                     case "drop-index" -> dropIndex(db, args);
                     case "indexes" -> indexes(db, args);
                     case "reindex" -> reindex(db, args);
+                    case "create-collection" -> createCollection(db, args);
+                    case "partitions" -> partitions(db, args);
                     default -> throw new UsageException("commande inconnue : " + args.command());
                 };
             }
@@ -259,18 +286,22 @@ public final class DocDbCli {
     private int get(Database db, Args args) {
         args.expect(2, "get <collection> <id> [--collscan | --hint <champ>] [--explain]");
         DocumentStore store = db.collection(args.get(1));
-        Optional<ObjectNode> doc;
-        QueryStats stats;
-        if (args.collscan() || args.hint() != null) {
-            Result<List<ObjectNode>> r = store.find(Filter.eq("_id", TextNode.valueOf(args.get(2))), args.findOptions());
-            doc = r.value().stream().findFirst();
-            stats = r.stats();
-        } else {
-            Result<Optional<ObjectNode>> r = store.findById(args.get(2));
-            doc = r.value();
-            stats = r.stats();
+        Optional<ObjectNode> doc = Optional.empty();
+        QueryStats stats = null;
+        List<Long> times = new ArrayList<>();
+        for (int run = 0; run < Math.max(1, args.repeat()); run++) {
+            if (args.collscan() || args.hint() != null) {
+                Result<List<ObjectNode>> r = store.find(Filter.eq("_id", TextNode.valueOf(args.get(2))), args.findOptions());
+                doc = r.value().stream().findFirst();
+                stats = r.stats();
+            } else {
+                Result<Optional<ObjectNode>> r = store.findById(args.get(2));
+                doc = r.value();
+                stats = r.stats();
+            }
+            times.add(stats.micros());
         }
-        printResult(args, doc.orElse(null), stats);
+        printResult(args, doc.orElse(null), stats, times);
         return OK;
     }
 
@@ -279,12 +310,19 @@ public final class DocDbCli {
         if (args.positional().size() == 2) {
             List<String> withFilter = List.of(args.get(0), args.get(1), "{}");
             args = new Args(withFilter, args.fsync(), args.limit(), args.rows(), false, args.unique(), args.collscan(),
-                    args.hint(), args.explain(), args.quiet());
+                    args.hint(), args.explain(), args.quiet(), args.partitionKey(), args.strategy(), args.partitions(),
+                    args.bounds(), args.repeat());
         }
         args.expect(2, synopsis);
         Filter filter = Filter.parse(args.get(2));
-        Result<List<ObjectNode>> result = db.collection(args.get(1)).find(filter, args.findOptions());
-        printResult(args, mapper.valueToTree(result.value()), result.stats());
+        DocumentStore store = db.collection(args.get(1));
+        Result<List<ObjectNode>> result = null;
+        List<Long> times = new ArrayList<>();
+        for (int run = 0; run < Math.max(1, args.repeat()); run++) {
+            result = store.find(filter, args.findOptions());
+            times.add(result.stats().micros());
+        }
+        printResult(args, mapper.valueToTree(result.value()), result.stats(), times);
         return OK;
     }
 
@@ -392,6 +430,63 @@ public final class DocDbCli {
         return OK;
     }
 
+    private int createCollection(Database db, Args args) throws IOException {
+        args.expect(1, "create-collection <collection> --partition-key <champ> [--strategy hash|range|value] "
+                + "[--partitions N] [--bounds b1,b2,…]");
+        if (args.partitionKey() == null) {
+            throw new UsageException("--partition-key est obligatoire");
+        }
+        PartitionStrategy strategy = switch (args.strategy()) {
+            case "hash" -> new HashStrategy(args.partitionKey(), args.partitions());
+            case "range" -> new RangeStrategy(args.partitionKey(), parseBounds(args.bounds()));
+            case "value" -> new ValueStrategy(args.partitionKey());
+            default -> throw new UsageException("stratégie inconnue : " + args.strategy() + " (hash, range ou value)");
+        };
+        PartitionedCollection created = db.createPartitioned(args.get(1), strategy);
+        ObjectNode node = mapper.createObjectNode().put("collection", args.get(1)).put("strategy", strategy.describe());
+        ArrayNode names = node.putArray("partitions");
+        strategy.declared().forEach(names::add);
+        node.set("partitioning", created.strategy().toJson(mapper));
+        printJson(node);
+        return OK;
+    }
+
+    /** {@code --bounds 2011,2012} (chaînes) ou {@code --bounds '[0,100,1000]'} (JSON, pour des nombres). */
+    private List<JsonNode> parseBounds(String bounds) throws IOException {
+        if (bounds == null || bounds.isBlank()) {
+            throw new UsageException("--bounds est obligatoire avec --strategy range (exemple : --bounds 2011,2012,2013)");
+        }
+        List<JsonNode> out = new ArrayList<>();
+        if (bounds.strip().startsWith("[")) {
+            mapper.readTree(bounds).forEach(out::add);
+        } else {
+            for (String b : bounds.split(",")) {
+                out.add(TextNode.valueOf(b.strip()));
+            }
+        }
+        return out;
+    }
+
+    private int partitions(Database db, Args args) {
+        args.expect(1, "partitions <collection>");
+        if (!(db.collection(args.get(1)) instanceof PartitionedCollection partitioned)) {
+            throw new IllegalArgumentException("la collection " + args.get(1) + " n'est pas partitionnée");
+        }
+        List<PartitionInfo> parts = partitioned.partitionStats();
+        ObjectNode node = mapper.createObjectNode().put("strategy", partitioned.strategy().describe());
+        node.set("partitions", mapper.valueToTree(parts));
+        List<PartitionInfo> keyed = parts.stream().filter(p -> !p.partition().equals(PartitionStrategy.NULL_PARTITION)).toList();
+        if (!keyed.isEmpty()) {
+            long min = keyed.stream().mapToLong(PartitionInfo::liveDocs).min().orElse(0);
+            long max = keyed.stream().mapToLong(PartitionInfo::liveDocs).max().orElse(0);
+            BigDecimal spread = max == 0 ? BigDecimal.ZERO
+                    : BigDecimal.valueOf((max - min) * 100.0 / max).setScale(1, RoundingMode.HALF_UP);
+            node.put("minDocs", min).put("maxDocs", max).put("spreadPercent", spread);
+        }
+        printJson(node);
+        return OK;
+    }
+
     private int genPosts(Args args) throws IOException {
         args.expect(1, "gen-posts <chemin/Posts.xml> [--rows N]");
         if (args.rows() <= 0) {
@@ -407,12 +502,19 @@ public final class DocDbCli {
 
     // ------------------------------------------------------------------ sortie
 
-    /** Le résultat (ou le plan avec {@code --explain}, ou rien avec {@code --quiet}), puis la ligne de mesure. */
-    private void printResult(Args args, JsonNode result, QueryStats stats) {
+    /**
+     * Le résultat (ou le plan avec {@code --explain}, ou rien avec {@code --quiet}), puis la ligne de mesure. Avec
+     * {@code --repeat N}, une ligne {@code [REPEAT]} donne aussi la première exécution (JVM froide) et la meilleure.
+     */
+    private void printResult(Args args, JsonNode result, QueryStats stats, List<Long> times) {
         if (args.explain()) {
             printJson(explain(stats));
         } else if (!args.quiet()) {
             printJson(result);
+        }
+        if (times.size() > 1) {
+            long best = times.stream().mapToLong(Long::longValue).min().orElse(0);
+            out.printf(Locale.ROOT, "[REPEAT] runs=%d first=%.3fms best=%.3fms%n", times.size(), times.get(0) / 1000.0, best / 1000.0);
         }
         out.println(stats.format());
     }
@@ -433,6 +535,12 @@ public final class DocDbCli {
         node.put("indexBytesRead", s.indexBytesRead());
         node.put("dataBytesRead", s.bytesRead() - s.indexBytesRead());
         node.put("filesOpened", s.filesOpened());
+        if (s.partitionsTotal() > 0) {
+            ArrayNode parts = node.putArray("partitions");
+            s.partitions().forEach(parts::add);
+            node.put("partitionsRead", s.partitions().size());
+            node.put("partitionsTotal", s.partitionsTotal());
+        }
         node.put("ms", BigDecimal.valueOf(s.micros()).movePointLeft(3).setScale(3, RoundingMode.HALF_UP));
         ArrayNode considered = node.putArray("considered");
         s.considered().forEach(considered::add);

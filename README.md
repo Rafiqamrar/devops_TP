@@ -10,7 +10,10 @@ Ce dépôt contient :
   **mesure ce qu'il lit** pour chaque requête ;
 - l'**étape 2** : des **index sur disque** (fichier trié + journal, comme un petit LSM), l'index primaire `_id` toujours
   présent, des index secondaires (uniques, multikey), un **planificateur** IXSCAN / COLLSCAN et `--explain`. Les mêmes
-  requêtes sont mesurées avec et sans index ([Étape 2 : index](#étape-2--index)).
+  requêtes sont mesurées avec et sans index ([Étape 2 : index](#étape-2--index)) ;
+- l'**étape 3** : le **partitionnement** d'une collection en plusieurs fichiers selon une clé (hachage, plage ou valeur),
+  le *partition pruning*, le *scatter-gather* en parallèle, un index global `_id → partition` et le déplacement d'un
+  document dont la clé change ([Étape 3 : partitionnement](#étape-3--partitionnement)).
 
 Stack : Java 21, Spring Boot 3.5, Maven (wrapper `./mvnw`). Données de test : posts Stack Exchange (`Posts.xml`).
 
@@ -24,7 +27,7 @@ Stack : Java 21, Spring Boot 3.5, Maven (wrapper `./mvnw`). Données de test : p
 | ✅ | bibliothèque standard Java | StAX pour le XML, `CRC32`, `ReentrantReadWriteLock`, `System.Logger` |
 | ✅ | Jackson pour le JSON | seule dépendance du moteur (`ObjectNode`) |
 | ✅ | Spring Web pour l'API | mode `serve` (actuator pour l'instant). **Aucun import Spring dans `engine`**, vérifié par `EngineIsolationTest` |
-| ✅ | JUnit 5 / AssertJ | 71 tests, `@TempDir` |
+| ✅ | JUnit 5 / AssertJ | 85 tests, `@TempDir` |
 | ❌ | bases existantes (H2, SQLite, RocksDB, MapDB, Redis, MongoDB…) | aucune |
 | ❌ | Spring Data / JPA / Hibernate | aucun |
 | ❌ | bibliothèques qui stockent, indexent ou interrogent à notre place (Lucene, Chronicle Map, Parquet, Arrow…) | aucune |
@@ -32,8 +35,8 @@ Stack : Java 21, Spring Boot 3.5, Maven (wrapper `./mvnw`). Données de test : p
 
 Les seules dépendances sont `spring-boot-starter-web`, `spring-boot-starter-actuator` et `spring-boot-starter-test`
 (tests). Le format de fichier, le parsing des lignes, le CRC, la reprise après crash, la compaction, le moteur de filtres,
-le verrouillage, la mesure, le format des index, la recherche dichotomique, la fusion des journaux et le planificateur
-sont écrits à la main.
+le verrouillage, la mesure, le format des index, la recherche dichotomique, la fusion des journaux, le planificateur, le
+hachage MurmurHash3 et le routage entre partitions sont écrits à la main.
 
 ## Structure
 
@@ -60,7 +63,10 @@ src/main/java/fr/enseirb/docdb/
 │   │   ├── Index             fichier trié + memtable + offsets morts + journal, fusion
 │   │   └── IndexManager      les index d'une collection : meta.json, rattrapage, reconstruction, unicité
 │   ├── query/QueryPlanner    choix IXSCAN / COLLSCAN par estimation de cardinalité et de coût
-│   └── partition/            (étape 3)
+│   └── partition/            le partitionnement (étape 3)
+│       ├── PartitionStrategy interface sealed : HashStrategy, RangeStrategy, ValueStrategy
+│       ├── Murmur3           MurmurHash3 x86 32 bits, écrit à la main (hachage stable)
+│       └── PartitionedCollection  une collection = des partitions (FileDocumentStore) + l'index global _id
 ├── cli/DocDbCli              les commandes
 ├── bench/                    PostsXmlLoader (StAX → insertMany), PostsXmlGenerator (Posts.xml synthétique),
 │                             JsonLoader (tableau JSON ou JSON Lines, MongoDB Extended JSON)
@@ -68,6 +74,7 @@ src/main/java/fr/enseirb/docdb/
 └── api/                      (API REST, plus tard)
 bench/step1.sh                script du bench de l'étape 1 (sans index)
 bench/step2.sh                script du bench de l'étape 2 (avec et sans index, coût des écritures)
+bench/step3.sh                script du bench de l'étape 3 (un fichier contre 8 partitions, plage annuelle)
 ```
 
 ## Build et tests
@@ -75,7 +82,7 @@ bench/step2.sh                script du bench de l'étape 2 (avec et sans index,
 Prérequis : JDK 21 (le wrapper télécharge Maven tout seul).
 
 ```bash
-./mvnw verify          # compile, lance les 71 tests, produit target/docdb.jar
+./mvnw verify          # compile, lance les 85 tests, produit target/docdb.jar
 ```
 
 Le jar est un jar exécutable Spring Boot : `target/docdb.jar`.
@@ -109,6 +116,8 @@ Le répertoire de données vient de la variable **`DATA_DIR`** (défaut `./data`
 | `drop-index <collection> <champ>` | supprime un index secondaire |
 | `indexes <collection>` | liste les index : entrées, journal, taille, unique, multikey |
 | `reindex <collection>` | reconstruit tous les index depuis `data.jsonl` |
+| `create-collection <collection> --partition-key <champ> [--strategy hash\|range\|value] [--partitions N] [--bounds …]` | crée une collection partitionnée vide (défaut : hachage en 8 partitions) |
+| `partitions <collection>` | documents et taille de chaque partition, écart entre la plus grosse et la plus petite |
 | `gen-posts <chemin/Posts.xml> [--rows N]` | *(en plus)* génère un `Posts.xml` synthétique, 59 000 lignes par défaut |
 | `serve` | démarre Spring Boot (port 8080 ou `$PORT`, `GET /actuator/health`) |
 
@@ -123,6 +132,8 @@ Options :
 | `--explain` | affiche le plan d'exécution au lieu des documents (`get`, `find`) |
 | `--quiet` | n'affiche que la ligne de mesure (`get`, `find`) |
 | `--unique` | index unique (`create-index`) |
+| `--repeat N` | exécute la requête N fois dans la même JVM (`get`, `find`) : la ligne `[REPEAT]` donne la 1re exécution (JVM froide) et la meilleure (JVM chaude) |
+| `--partition-key`, `--strategy`, `--partitions`, `--bounds` | options de `create-collection` (`--bounds 2011,2012` pour des chaînes, `--bounds '[0,100]'` en JSON pour des nombres) |
 
 Codes de sortie : `0` OK, `1` erreur (doublon, violation d'index unique, JSON invalide…), `2` mauvaise utilisation.
 
@@ -604,9 +615,200 @@ index `OwnerUserId` et `Score`, mesure à nouveau, puis charge 10 000 documents 
   l'étape 1 (table des versions en mémoire) à environ 1,8 à 2,5 s (une dichotomie dans `_id.idx` par document pour
   refuser les doublons). Créer un index sur les 59 000 posts prend environ 0,5 à 0,8 s (un parcours, un tri, une écriture).
 
+## Étape 3 : partitionnement
+
+### Les fichiers d'une collection partitionnée
+
+```
+collections/posts8/
+├── meta.json        {"partitioning": {"strategy":"hash","key":"OwnerUserId","partitions":8}, "indexes": [...]}
+├── p00/ … p07/      une partition = un FileDocumentStore : son data.jsonl et ses propres index (_id.idx, OwnerUserId.idx…)
+├── p_null/          les documents sans la clé (comptes supprimés : 1 229 posts sans OwnerUserId)
+└── _id_global/      l'index global _id → partition (une petite collection {"_id":"42","p":"p03"} et son _id.idx)
+```
+
+Une collection partitionnée se crée vide, puis se remplit normalement (`insert`, `load`…) :
+
+```bash
+docdb create-collection posts8 --partition-key OwnerUserId --partitions 8          # hachage (défaut)
+docdb create-collection postsy --partition-key CreationDate --strategy range --bounds 2011,2012,2013
+docdb create-collection poststype --partition-key PostTypeId --strategy value
+```
+
+### Les trois stratégies
+
+| Stratégie | Principe | Partitions | Avantage | Inconvénient |
+|---|---|---|---|---|
+| **hash** | `murmur3(clé) mod N` | `p00` … `p07`, `p_null` | répartition équilibrée des clés, idéal pour le sharding | une plage sur la clé lit toutes les partitions |
+| **range** | des bornes `b1 < b2 < …` découpent les valeurs en intervalles `[bi, bi+1[` | `p_min`, `p_2011`, `p_2012`, `p_2013`, `p_null` | une plage ne lit que les partitions de la plage | partition chaude (l'année en cours reçoit tout) |
+| **value** | une partition par valeur | `v_1`, `v_2`, `p_null` | simple et lisible | déséquilibré (23 561 questions, 35 439 réponses), peu de valeurs possibles |
+
+**Choix par défaut : `OwnerUserId` en hachage sur 8 partitions.** La requête métier typique (« les posts d'un
+utilisateur ») ne lit qu'une partition, et la répartition est équilibrée pour le sharding de l'étape 5. Piège :
+partitionner sur `_id` équilibrerait parfaitement, mais aucune requête métier ne filtre dessus, sauf la lecture par id
+(`--partition-key _id` est refusé avec cette explication).
+
+- **Hachage stable** : MurmurHash3 x86 32 bits **écrit à la main** (`Murmur3`, vérifié contre les valeurs de référence),
+  sur la forme canonique de la valeur, donc `41` et `41.0` vont dans la même partition. Pas `String.hashCode()` : le
+  numéro de partition est écrit sur le disque, il ne doit jamais changer.
+- **Plage** : avec `CreationDate` et les bornes `2011,2012,2013`, chaque partition contient une année, car les dates
+  ISO-8601 se comparent comme des chaînes (`"2012-03-05T…" >= "2012"`). Les données synthétiques couvrent 2010 à 2013 :
+  4 partitions. Avec le vrai dump (2008 à 2021), on aurait une partition par année, soit 14.
+- **La clé doit être une valeur simple** : un tableau ou un objet est refusé, comme une clé de sharding MongoDB.
+
+### Le routeur : quelles partitions lire ?
+
+```java
+sealed interface PartitionStrategy permits HashStrategy, RangeStrategy, ValueStrategy {
+    String partitionFor(JsonNode keyValue);                  // à l'écriture
+    Set<String> partitionsFor(Filter filter, Set<String> all); // à la lecture : lesquelles lire ?
+}
+```
+
+| Filtre | hash | range | value |
+|---|---|---|---|
+| égalité sur la clé (`OwnerUserId = 41`) | 1 partition | 1 partition | 1 partition |
+| `$in` sur la clé | les partitions des valeurs | idem | idem |
+| plage sur la clé (`$gt`, `$lt`…) | toutes sauf `p_null` | **les partitions de la plage** (`< 2013` n'ouvre pas `p_2013`) | toutes |
+| `{"OwnerUserId": null}` | `p_null` | `p_null` | `p_null` |
+| sans la clé (`Score > 100`) | **toutes : scatter-gather** | toutes | toutes |
+| égalité sur `_id` | **1 partition, par l'index global** | idem | idem |
+
+**Scatter-gather** : les partitions retenues sont interrogées **en parallèle** (un thread virtuel Java 21 par partition),
+chacune avec **ses propres index** et son propre planificateur (`limit` est transmis à chaque partition), puis les
+résultats sont fusionnés et `limit` appliqué. Sans tri, l'ordre suit les partitions (comme MongoDB sans `sort`).
+
+### L'index global `_id → partition`
+
+Sans lui, une lecture par `_id` qui ne connaît pas la clé devrait interroger les 9 partitions. `_id_global/` est une
+petite collection (même format, même index `_id.idx` que les autres) qui associe chaque `_id` à sa partition :
+
+- `get posts8 42` lit l'entrée de l'index global, puis une seule partition (1 666 octets lus) ;
+- il garantit l'**unicité de `_id` dans toute la collection** : un `_id` existant est refusé même avec une autre clé ;
+- il est écrit **avant** la partition (et effacé **après** elle pour un delete) : tout document vivant y a une entrée, et
+  une entrée sans document (écriture interrompue par un crash) est vérifiée puis ignorée.
+
+### Un update qui change la clé de partition
+
+Le document doit **changer de partition**. Le déplacement se fait en quatre écritures, dans cet ordre :
+
+1. l'index global note l'ancienne et la nouvelle partition (`{"p":"p06","from":"p00"}`) ;
+2. la nouvelle copie est écrite dans `p06`, avec une **version supérieure** (`_v + 1`) ;
+3. l'ancienne copie est supprimée de `p00` (tombstone) ;
+4. l'index global ne garde que `p06`.
+
+Si un crash l'interrompt, aucune donnée n'est perdue : entre 1 et 2, la lecture trouve encore l'ancienne copie (`from`) ;
+entre 2 et 3, il y a deux copies, et les lectures gardent **celle de plus grande version** (la fusion du scatter-gather
+élimine l'autre). La prochaine écriture du document efface la copie restante. Les deux cas sont testés.
+
+### Index d'une collection partitionnée
+
+`create-index` crée l'index dans **chaque partition**, et une partition créée plus tard le reçoit à son ouverture (la
+liste est dans le `meta.json` de la collection). Un **index unique est refusé** : il ne serait vérifié que dans chaque
+partition. C'est la règle de MongoDB, où un index unique sur une collection shardée doit contenir la clé de sharding.
+L'unicité de `_id` est, elle, garantie par l'index global.
+
+### JVM froide, JVM chaude
+
+Chaque commande CLI démarre une JVM neuve. Dans ce cas, les 9 threads du scatter-gather se disputent les cœurs avec le
+compilateur JIT, et la lecture parallèle est plus **lente** que la lecture séquentielle (1,2 s contre 0,9 s). Une fois
+la JVM chaude (le serveur de l'étape 4), elle est **deux fois plus rapide** (≈ 100 ms contre ≈ 230 ms). L'option
+`--repeat N` exécute la même requête N fois dans la même JVM pour mesurer les deux.
+
+## Essayer l'étape 3 à la main
+
+```bash
+docdb() { java -jar target/docdb.jar "$@"; }
+export DATA_DIR=./data/demo3 && rm -rf data/demo3
+
+# une collection en 8 partitions par hachage de OwnerUserId
+docdb create-collection posts8 --partition-key OwnerUserId --partitions 8
+docdb load posts8 bench/Posts.xml | tail -1          # ≈ 5 s
+ls data/demo3/collections/posts8                     # p00 … p07, p_null, _id_global, meta.json
+docdb partitions posts8                              # ≈ 7 000 posts par partition, écart ≈ 16 %
+
+# partition pruning : un filtre sur la clé ne lit qu'une partition
+docdb find posts8 '{"OwnerUserId":41}' --explain     # partitions [ "p00" ], 7,7 Mo lus au lieu de 63 Mo
+docdb find posts8 '{"Score":{"$gt":100}}' --quiet    # pas la clé : partitions=9/9 (scatter-gather)
+docdb find posts8 '{"Score":{"$gt":100}}' --quiet --repeat 5   # 1re exécution froide, puis à chaud
+
+# lecture par _id : l'index global
+docdb get posts8 42 --quiet                          # partitions=1/9, ≈ 1,7 Ko lus
+docdb get posts8 42 --collscan --quiet               # sans index : les 9 partitions
+
+# un update qui change la clé déplace le document (le post 331 appartient à l'utilisateur 41)
+docdb get posts8 331 --explain | grep -A1 '"partitions"'    # p00
+docdb update posts8 331 '{"OwnerUserId":7}'
+docdb get posts8 331 --explain | grep -A1 '"partitions"'    # p06, "_v" : 2
+docdb find posts8 '{"_id":"331"}' --collscan --quiet         # une seule copie dans toute la collection
+docdb insert posts8 '{"_id":"331","OwnerUserId":99999}'      # refusé : _id déjà présent (index global)
+
+# une partition par année
+docdb create-collection postsy --partition-key CreationDate --strategy range --bounds 2011,2012,2013
+docdb load postsy bench/Posts.xml | tail -1
+docdb find postsy '{"CreationDate":{"$gte":"2012","$lt":"2013"}}' --quiet   # partitions=1/4, 19 Mo lus
+
+# une partition par valeur : déséquilibré
+docdb create-collection poststype --partition-key PostTypeId --strategy value
+docdb load poststype bench/Posts.xml | tail -1
+docdb partitions poststype                           # v_1 : 23 561, v_2 : 35 439
+```
+
+Pour tout effacer après : `rm -rf data/demo3`.
+
+## Benchmarks – Étape 3
+
+```bash
+./mvnw -q -DskipTests package
+bench/step3.sh                    # ≈ 35 s
+```
+
+Le script charge les 59 000 posts dans trois collections (`posts` : un fichier ; `posts8` : hachage de `OwnerUserId` en
+8 partitions ; `postsy` : une partition par année de `CreationDate`), puis exécute chaque requête 5 fois dans la même JVM
+(`--repeat 5`).
+
+**Répartition** de `posts8` : de 6 624 à 7 892 posts par partition, soit **16,1 %** d'écart entre la plus grosse et la
+plus petite, et 1 229 posts dans `p_null`. Le hachage équilibre les **clés**, pas forcément les documents : l'utilisateur
+le plus actif (865 posts) reste entier dans sa partition.
+
+| Requête | Collection | Plan | Partitions lues | Octets lus | Docs examinés | 1re exécution | À chaud |
+|---|---|---|---:|---:|---:|---:|---:|
+| `OwnerUserId = 41`, sans index | `posts` | COLLSCAN | 1/1 | 63 326 713 | 59 000 | 380 ms | 245 ms |
+| `OwnerUserId = 41`, sans index | `posts8` | COLLSCAN | **1/9** | **7 748 451** | 7 170 | 137 ms | **42 ms** |
+| `Score > 100` (pas la clé) | `posts` | COLLSCAN | 1/1 | 63 326 713 | 59 000 | 352 ms | 210 ms |
+| `Score > 100` (pas la clé) | `posts8` | COLLSCAN | **9/9** | 63 326 713 | 59 000 | 1 389 ms | 87 ms |
+| `CreationDate` en 2012 | `posts` | COLLSCAN | 1/1 | 63 326 713 | 59 000 | 464 ms | 264 ms |
+| `CreationDate` en 2012 | `postsy` | COLLSCAN | **1/4** | **18 997 048** | 17 712 | 215 ms | 121 ms |
+| `get 42` | `posts` | IXSCAN `_id` | 1/1 | 1 056 | 1 | 25 ms | 0,2 ms |
+| `get 42` | `posts8` | IXSCAN `_id` (index global) | 1/9 | 1 666 | 1 | 9 ms | 0,4 ms |
+| `OwnerUserId = 41`, avec index | `posts` | IXSCAN `OwnerUserId` | 1/1 | 62 747 | 51 | 11 ms | 2,0 ms |
+| `OwnerUserId = 41`, avec index | `posts8` | IXSCAN `OwnerUserId` | 1/9 | 62 555 | 51 | 53 ms | 7,7 ms |
+
+| Chargement des 59 000 posts | Temps | Octets écrits, données | Octets écrits, index |
+|---|---:|---:|---:|
+| `posts` (un fichier) | 2,7 s | 63 326 713 | 16 224 832 |
+| `posts8` (8 partitions + index global) | 6,4 s | 63 326 713 | 29 300 419 |
+| `postsy` (4 partitions + index global) | 3,2 s | 63 326 713 | 30 855 832 |
+
+**Lecture des résultats.**
+
+- **Sur la clé, sans index** : on ne lit plus qu'**une partition sur 9**, environ 1/8 du volume (7,7 Mo au lieu de
+  63 Mo), et c'est 6 fois plus rapide à chaud.
+- **Sur la clé, avec index** : on lit l'index d'une seule partition. Le volume est le même qu'avec l'index de la
+  collection entière (l'index était déjà très sélectif) : partitionner et indexer sont deux leviers différents.
+- **Pas sur la clé** (`Score > 100`) : **aucun gain en octets**, toutes les partitions sont lues (scatter-gather) et
+  plus de fichiers sont ouverts (9 au lieu de 1). C'est la réponse à la question de l'énoncé. À chaud, la lecture
+  parallèle est plus rapide (87 ms contre 210 ms) ; à froid, beaucoup plus lente (voir « JVM froide, JVM chaude »).
+- **Plage annuelle** : une requête sur 2012 ne lit qu'**une partition sur 4** (19 Mo). Avec le vrai dump, ce serait une
+  sur 14.
+- **Lecture par `_id`** : l'index global ajoute une petite lecture (1 666 octets au lieu de 1 056) mais évite
+  d'interroger les 9 partitions.
+- **Coût en écriture** : l'index global double les écritures (une entrée par document, dans sa propre collection) et
+  chaque partition maintient son index `_id` : le chargement passe de 2,7 s à 6,4 s.
+
 ## Tests
 
-`./mvnw verify` lance 71 tests (JUnit 5 + AssertJ, `@TempDir`) :
+`./mvnw verify` lance 85 tests (JUnit 5 + AssertJ, `@TempDir`) :
 
 | # | Exigence | Test |
 |---|---|---|
@@ -638,6 +840,21 @@ index `OwnerUserId` et `Score`, mesure à nouveau, puis charge 10 000 documents 
 | clé normalisée : ordre des nombres, chaînes tronquées, types séparés, multikey | `IndexKeyTest` (5 tests), `multikeyIndexOnArraysDoesNotIntersectBounds`, `idsSharingALongPrefixAreStillFoundExactly` |
 | chargeur JSON (tableau, JSON Lines, Extended JSON) | `JsonLoaderTest` (3 tests) |
 
+Étape 3 (`PartitionTest`, `DocDbCliTest.partitionedCollectionCommands`) :
+
+| Exigence | Test |
+|---|---|
+| mêmes résultats avec 1 fichier et 8 partitions sur un jeu de requêtes aléatoires (après updates qui changent de partition, replace, delete, réouverture, compaction) | `oneFileAndEightPartitionsGiveTheSameResults` |
+| `explain` sur la clé : une seule partition lue ; sans la clé : toutes | `explainShowsOnePartitionOnTheKeyAndAllWithoutIt` |
+| update qui change `OwnerUserId` : le document change de partition, aucun doublon | `updateThatChangesTheKeyMovesTheDocumentWithoutDuplicate` |
+| répartition : écart < 20 % entre la plus grosse et la plus petite partition en hachage | `hashSpreadsKeysEvenly` |
+| plage annuelle : seules les partitions de la plage sont lues | `rangeStrategyReadsOnlyThePartitionsOfTheRange` |
+| une partition par valeur | `valueStrategyHasOnePartitionPerValue` |
+| index global : lecture par `_id` sur une partition, unicité de `_id` entre partitions | `findByIdUsesTheGlobalIndexAndReadsOnePartition`, `idsAreUniqueAcrossPartitions` |
+| déplacement interrompu par un crash (avant ou après la nouvelle copie) | `anInterruptedMoveKeepsTheNewestCopyAndIsCleanedOnTheNextWrite`, `aMoveInterruptedBeforeTheNewCopyStillFindsTheOldOne` |
+| index créés dans toutes les partitions, y compris les nouvelles ; index unique refusé | `indexesAreCreatedInEveryPartitionIncludingNewOnes` |
+| MurmurHash3 conforme à la référence ; clés et stratégies invalides refusées | `murmur3MatchesTheReferenceImplementation`, `invalidKeysAndStrategiesAreRejected` |
+
 ## Limites connues
 
 - **Clé tronquée à 15 octets** : des chaînes qui partagent leurs 15 premiers octets ont la même clé. Les 32 ObjectId de
@@ -647,6 +864,10 @@ index `OwnerUserId` et `Score`, mesure à nouveau, puis charge 10 000 documents 
 - La **reconstruction** et la création d'un index trient toutes les entrées en mémoire (59 000 × 32 o, sans problème ici).
 - Pas d'index composé ni partiel ; un index devenu multikey le reste. Le planificateur ne compte pas les offsets morts
   dans ses estimations.
+- **Partitionnement** : la stratégie et le nombre de partitions sont fixés à la création (pas de repartitionnement ni de
+  hachage cohérent). Un `insertMany` qui échoue dans une partition peut avoir déjà écrit dans les autres. Un déplacement
+  interrompu par un crash laisse une copie de plus (invisible en lecture, comptée par `stats`) jusqu'à la prochaine
+  écriture du document. L'index global double le coût des écritures.
 - **Un seul processus écrivain** par collection : le verrou est en mémoire, rien n'empêche deux processus d'écrire dans le
   même fichier en même temps (pas de `FileLock`).
 - **La compaction supprime les tombstones** : si un id supprimé est réinséré après une compaction, son `_v` repart de 1.
@@ -662,5 +883,4 @@ index `OwnerUserId` et `Score`, mesure à nouveau, puis charge 10 000 documents 
 
 ## Suite
 
-- **Étape 3 – partitionnement** : `engine/partition`, plusieurs fichiers par collection (`filesOpened`).
 - **Réplication / cluster** (`cluster`, résolution de conflits par `_v`), **API REST** (`api`), Docker, Kubernetes.

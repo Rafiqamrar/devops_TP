@@ -120,6 +120,11 @@ public final class Filter {
         return deepEquals(a, b);
     }
 
+    /** Ordre au sens des filtres ({@code $gt}, {@code $lt}…) ; {@code null} si les deux valeurs ne sont pas comparables. */
+    public static Integer compareValues(JsonNode a, JsonNode b) {
+        return compare(a, b);
+    }
+
     @Override
     public String toString() {
         return source;

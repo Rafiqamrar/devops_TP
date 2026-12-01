@@ -230,7 +230,7 @@ public final class FileDocumentStore implements DocumentStore {
 
     @Override
     public boolean update(String id, ObjectNode patch) {
-        ObjectNode changes = normalizePatch(id, patch);
+        ObjectNode changes = Patch.normalize(id, patch);
         writeLock.lock();
         try {
             ensureOpen();
@@ -240,9 +240,7 @@ public final class FileDocumentStore implements DocumentStore {
             }
             LogRecord latest = record(current); // l'index primaire donne l'offset : une seule ligne lue
             ObjectNode merged = latest.doc();
-            for (Map.Entry<String, JsonNode> change : changes.properties()) {
-                setPath(merged, change.getKey(), change.getValue());
-            }
+            Patch.apply(merged, changes);
             checkUnique(merged, current.offset());
             write(List.of(LogRecord.put(id, latest.version() + 1, now(), merged)), new long[]{current.offset()});
             return true;
@@ -272,6 +270,28 @@ public final class FileDocumentStore implements DocumentStore {
             checkUnique(prepared, current.offset());
             write(List.of(LogRecord.put(id, v, now(), prepared)), new long[]{current.offset()});
             return true;
+        } finally {
+            writeLock.unlock();
+        }
+    }
+
+    /**
+     * Écrit {@code doc} comme nouvelle version de {@code id}, avec une version au moins égale à {@code minVersion}
+     * (et toujours supérieure à la version courante). Sert à déplacer un document entre partitions sans que sa
+     * version redescende.
+     *
+     * @return la version écrite
+     */
+    public long putVersion(String id, ObjectNode doc, long minVersion) {
+        ObjectNode prepared = withId(id, doc);
+        writeLock.lock();
+        try {
+            ensureOpen();
+            IndexManager.Pointer current = latest(id);
+            long v = Math.max(minVersion, current == null ? 1 : record(current).version() + 1);
+            checkUnique(prepared, current == null || current.tombstone() ? -1 : current.offset());
+            write(List.of(LogRecord.put(id, v, now(), prepared)), new long[]{previous(current)});
+            return v;
         } finally {
             writeLock.unlock();
         }
@@ -792,56 +812,6 @@ public final class FileDocumentStore implements DocumentStore {
             return raw.asText();
         }
         throw new IllegalArgumentException("_id doit être une chaîne ou un nombre non vide");
-    }
-
-    /** Accepte {@code {"a":1}} ou {@code {"$set":{"a":1}}}. Refuse les autres opérateurs et tout changement d'{@code _id}. */
-    private static ObjectNode normalizePatch(String id, ObjectNode patch) {
-        if (patch == null) {
-            throw new IllegalArgumentException("patch obligatoire");
-        }
-        JsonNode set = patch.get("$set");
-        ObjectNode changes = patch;
-        if (set != null) {
-            if (patch.size() != 1 || !set.isObject()) {
-                throw new IllegalArgumentException("seul l'opérateur $set est supporté");
-            }
-            changes = (ObjectNode) set;
-        }
-        changes = changes.deepCopy();
-        for (Map.Entry<String, JsonNode> field : changes.properties()) {
-            if (field.getKey().startsWith("$")) {
-                throw new IllegalArgumentException("opérateur de mise à jour non supporté : " + field.getKey());
-            }
-        }
-        JsonNode newId = changes.remove(ID);
-        if (newId != null && !newId.asText().equals(id)) {
-            throw new IllegalArgumentException("_id ne peut pas être modifié");
-        }
-        changes.remove(VERSION);
-        return changes;
-    }
-
-    /** {@code $set} avec notation pointée : crée les objets intermédiaires manquants. */
-    private static void setPath(ObjectNode root, String path, JsonNode value) {
-        String[] segments = path.split("\\.", -1);
-        ObjectNode current = root;
-        for (int i = 0; i < segments.length; i++) {
-            if (segments[i].isEmpty()) {
-                throw new IllegalArgumentException("chemin invalide : '" + path + "'");
-            }
-            if (i == segments.length - 1) {
-                current.set(segments[i], value);
-                return;
-            }
-            JsonNode child = current.get(segments[i]);
-            if (child == null || child.isNull()) {
-                current = current.putObject(segments[i]);
-            } else if (child instanceof ObjectNode object) {
-                current = object;
-            } else {
-                throw new IllegalArgumentException("impossible de créer '" + path + "' : '" + segments[i] + "' n'est pas un objet");
-            }
-        }
     }
 
     /** Ajoute {@code _v} au document renvoyé, en {@code int} si possible, comme le ferait un parsing JSON. */

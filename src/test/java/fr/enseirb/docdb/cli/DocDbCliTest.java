@@ -142,6 +142,36 @@ class DocDbCliTest {
     }
 
     @Test
+    void partitionedCollectionCommands() throws Exception {
+        Path sample = Path.of(getClass().getResource("/posts-sample.xml").toURI());
+
+        Run create = cli("create-collection", "posts4", "--partition-key", "OwnerUserId", "--partitions", "4");
+        assertThat(create.code()).isZero();
+        assertThat(mapper.readTree(create.out()).get("partitions")).hasSize(5); // p00…p03 + p_null
+        assertThat(cli("create-collection", "posts4", "--partition-key", "OwnerUserId").code()).isEqualTo(DocDbCli.ERROR);
+        assertThat(cli("load", "posts4", sample.toString()).lastLine()).startsWith("[LOAD] rows=5");
+
+        Run onKey = cli("find", "posts4", "{\"OwnerUserId\":41}", "--explain");
+        JsonNode plan = mapper.readTree(onKey.json());
+        assertThat(plan.get("returned").asInt()).isEqualTo(2);
+        assertThat(plan.get("partitionsRead").asInt()).isEqualTo(1);
+        assertThat(onKey.lastLine()).contains("partitions=1/");
+        assertThat(cli("find", "posts4", "{}", "--quiet").lastLine()).contains("returned=5");
+        assertThat(cli("get", "posts4", "3").lastLine()).startsWith("[IXSCAN] index=_id partitions=1/").contains("returned=1");
+
+        JsonNode partitions = mapper.readTree(cli("partitions", "posts4").out());
+        assertThat(partitions.get("strategy").asText()).isEqualTo("hash(OwnerUserId) mod 4");
+        assertThat(partitions.get("partitions")).extracting(p -> p.get("liveDocs").asLong()).contains(1L);
+        assertThat(cli("find", "posts4", "{\"OwnerUserId\":41}", "--quiet", "--repeat", "3").out()).contains("[REPEAT] runs=3");
+
+        Run years = cli("create-collection", "years", "--partition-key", "CreationDate", "--strategy", "range", "--bounds", "2011,2012");
+        assertThat(mapper.readTree(years.out()).get("partitions")).extracting(JsonNode::asText)
+                .containsExactly("p_min", "p_2011", "p_2012", "p_null");
+        assertThat(cli("create-collection", "bad", "--partition-key", "x", "--strategy", "range").code()).isEqualTo(DocDbCli.USAGE);
+        assertThat(cli("partitions", "plain").code()).isEqualTo(DocDbCli.ERROR);
+    }
+
+    @Test
     void genPostsWritesAnXmlFile() {
         Path xml = dataDir.resolve("gen/Posts.xml");
 
