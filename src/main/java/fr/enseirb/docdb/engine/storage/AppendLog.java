@@ -29,6 +29,7 @@ public final class AppendLog implements Closeable {
     private final int syncEvery;
     private FileChannel channel;
     private long size;
+    private long bytesWritten;
     private int unsyncedLines;
 
     private AppendLog(Path path, FsyncMode fsync, int syncEvery) throws IOException {
@@ -53,6 +54,11 @@ public final class AppendLog implements Closeable {
         return path;
     }
 
+    /** Octets ajoutés depuis l'ouverture. */
+    public long bytesWritten() {
+        return bytesWritten;
+    }
+
     /** Taille du journal : offset où sera écrite la prochaine ligne. */
     public long size() {
         return size;
@@ -63,6 +69,7 @@ public final class AppendLog implements Closeable {
         long offset = size;
         writeFully(ByteBuffer.wrap(line));
         size += line.length;
+        bytesWritten += line.length;
         if (fsync == FsyncMode.ALWAYS) {
             channel.force(true);
         } else if (++unsyncedLines >= syncEvery) {
@@ -87,6 +94,7 @@ public final class AppendLog implements Closeable {
         }
         buffer.flip();
         writeFully(buffer);
+        bytesWritten += offset - size;
         size = offset;
         force();
         return offsets;

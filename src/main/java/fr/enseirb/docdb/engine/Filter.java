@@ -26,15 +26,20 @@ public final class Filter {
     private static final ObjectMapper MAPPER = new ObjectMapper();
     private static final Filter ALL = new Filter(List.of(), "{}");
 
-    private enum Op { EQ, NE, GT, GTE, LT, LTE, IN }
+    /** Les opérateurs supportés. */
+    public enum Op { EQ, NE, GT, GTE, LT, LTE, IN }
 
-    private record Condition(String path, String[] segments, Op op, JsonNode operand) {
+    /** Une condition du filtre, telle que la voit le planificateur : {@code path op operand}. */
+    public record Condition(String path, Op op, JsonNode operand) {
     }
 
-    private final List<Condition> conditions;
+    private record Term(String path, String[] segments, Op op, JsonNode operand) {
+    }
+
+    private final List<Term> conditions;
     private final String source;
 
-    private Filter(List<Condition> conditions, String source) {
+    private Filter(List<Term> conditions, String source) {
         this.conditions = conditions;
         this.source = source;
     }
@@ -59,7 +64,7 @@ public final class Filter {
         if (!node.isObject()) {
             throw new IllegalArgumentException("un filtre doit être un objet JSON");
         }
-        List<Condition> conditions = new ArrayList<>();
+        List<Term> conditions = new ArrayList<>();
         for (Map.Entry<String, JsonNode> field : node.properties()) {
             String path = field.getKey();
             if (path.startsWith("$")) {
@@ -72,27 +77,47 @@ public final class Filter {
             JsonNode value = field.getValue();
             if (isOperatorObject(value)) {
                 for (Map.Entry<String, JsonNode> op : value.properties()) {
-                    conditions.add(new Condition(path, segments, parseOp(op.getKey(), op.getValue()), op.getValue()));
+                    conditions.add(new Term(path, segments, parseOp(op.getKey(), op.getValue()), op.getValue()));
                 }
             } else {
-                conditions.add(new Condition(path, segments, Op.EQ, value));
+                conditions.add(new Term(path, segments, Op.EQ, value));
             }
         }
         return new Filter(List.copyOf(conditions), node.toString());
+    }
+
+    /** Filtre d'égalité sur un seul champ, par exemple {@code {"_id": "42"}}. */
+    public static Filter eq(String path, JsonNode value) {
+        return of(MAPPER.createObjectNode().set(path, value));
     }
 
     public boolean isEmpty() {
         return conditions.isEmpty();
     }
 
+    /** Les conditions, dans l'ordre du filtre (ET implicite). */
+    public List<Condition> conditions() {
+        return conditions.stream().map(t -> new Condition(t.path(), t.op(), t.operand())).toList();
+    }
+
     /** {@code true} si le document vérifie toutes les conditions (ET implicite). */
     public boolean matches(JsonNode doc) {
-        for (Condition c : conditions) {
+        for (Term c : conditions) {
             if (!test(c, resolve(doc, c.segments()))) {
                 return false;
             }
         }
         return true;
+    }
+
+    /** La valeur d'un champ (notation pointée), avec les mêmes règles que les filtres ; {@code null} si absent. */
+    public static JsonNode valueAt(JsonNode doc, String path) {
+        return resolve(doc, path.split("\\."));
+    }
+
+    /** Égalité au sens des filtres : les nombres sont comparés par valeur (41 == 41.0). */
+    public static boolean sameValue(JsonNode a, JsonNode b) {
+        return deepEquals(a, b);
     }
 
     @Override
@@ -168,7 +193,7 @@ public final class Filter {
         return true;
     }
 
-    private static boolean test(Condition c, JsonNode value) {
+    private static boolean test(Term c, JsonNode value) {
         return switch (c.op()) {
             case EQ -> equalsMatch(value, c.operand());
             case NE -> !equalsMatch(value, c.operand());

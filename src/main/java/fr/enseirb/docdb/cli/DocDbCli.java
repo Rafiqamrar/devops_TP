@@ -4,7 +4,10 @@ import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.ObjectWriter;
+import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
+import com.fasterxml.jackson.databind.node.TextNode;
+import fr.enseirb.docdb.bench.JsonLoader;
 import fr.enseirb.docdb.bench.PostsXmlGenerator;
 import fr.enseirb.docdb.bench.PostsXmlLoader;
 import fr.enseirb.docdb.engine.CollectionStats;
@@ -13,13 +16,18 @@ import fr.enseirb.docdb.engine.Database;
 import fr.enseirb.docdb.engine.DocDbException;
 import fr.enseirb.docdb.engine.DocumentStore;
 import fr.enseirb.docdb.engine.Filter;
+import fr.enseirb.docdb.engine.FindOptions;
 import fr.enseirb.docdb.engine.FsyncMode;
+import fr.enseirb.docdb.engine.QueryStats;
 import fr.enseirb.docdb.engine.Result;
 import fr.enseirb.docdb.engine.StoreOptions;
+import fr.enseirb.docdb.engine.WriteStats;
 
 import java.io.IOException;
 import java.io.PrintStream;
 import java.io.UncheckedIOException;
+import java.math.BigDecimal;
+import java.math.RoundingMode;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
@@ -30,7 +38,8 @@ import java.util.Optional;
  * Ligne de commande. Le répertoire de données vient de {@code DATA_DIR} (défaut {@code ./data}).
  * <p>
  * Sortie : le résultat en JSON sur stdout, puis une ligne de mesure, par exemple
- * {@code [COLLSCAN] returned=1 bytesRead=… docsExamined=… filesOpened=1 time=…ms}.
+ * {@code [COLLSCAN] returned=1 bytesRead=… docsExamined=… filesOpened=1 time=…ms} ou
+ * {@code [IXSCAN] index=OwnerUserId returned=… bytesRead=… docsExamined=… filesOpened=2 keysExamined=… time=…ms}.
  * Codes de sortie : 0 = OK, 1 = erreur, 2 = mauvaise utilisation.
  */
 public final class DocDbCli {
@@ -40,25 +49,39 @@ public final class DocDbCli {
     public static final int USAGE = 2;
 
     private static final String USAGE_TEXT = """
-            Usage : java -jar target/docdb.jar [--fsync always|batch] <commande> [arguments]
+            Usage : java -jar target/docdb.jar [options] <commande> [arguments]
 
             Commandes :
               insert  <collection> '<json>'               insère un document (_id généré s'il est absent)
-              get     <collection> <id>                   lit un document par _id
-              find    <collection> '<filtre>' [--limit N] cherche les documents ({} = tous)
+              get     <collection> <id>                   lit un document par _id (index primaire)
+              find    <collection> '<filtre>'             cherche les documents ({} = tous)
               update  <collection> <id> '<patch>'         fusionne des champs ($set)
               replace <collection> <id> '<json>'          remplace le document entier
               delete  <collection> <id>                   supprime un document (tombstone)
-              load    <collection> <Posts.xml>            charge un dump Stack Exchange
-              compact <collection>                        réécrit le fichier sans les lignes mortes
+              load    <collection> <fichier>              charge un Posts.xml, ou un .json (tableau ou JSON Lines)
+              compact <collection>                        réécrit le fichier sans les lignes mortes (index reconstruits)
               stats   <collection>                        documents vivants, lignes, taille
+              create-index <collection> <champ> [--unique]  crée l'index <champ>.idx
+              drop-index   <collection> <champ>           supprime un index secondaire
+              indexes      <collection>                   liste les index
+              reindex      <collection>                   reconstruit tous les index depuis data.jsonl
               gen-posts <Posts.xml> [--rows N]            génère un Posts.xml synthétique (défaut 59000 lignes)
               serve                                       démarre le serveur Spring Boot
+
+            Options :
+              --limit N          nombre maximum de résultats (find)
+              --collscan         force le parcours complet, sans index (get, find)
+              --hint <champ>     force l'index de ce champ (get, find)
+              --explain          affiche le plan d'exécution au lieu des documents (get, find)
+              --quiet            n'affiche que la ligne de mesure (get, find)
+              --unique           index unique (create-index)
+              --fsync always|batch   durabilité des écritures (défaut always)
 
             Environnement : DATA_DIR (défaut ./data)
             Exemples :
               java -jar target/docdb.jar insert posts '{"_id":"1","Title":"Hello","Score":3}'
-              java -jar target/docdb.jar find posts '{"Score":{"$gt":100}}' --limit 5
+              java -jar target/docdb.jar create-index posts Score
+              java -jar target/docdb.jar find posts '{"Score":{"$gt":100}}' --explain
             """;
 
     private final Path dataDir;
@@ -80,7 +103,8 @@ public final class DocDbCli {
     }
 
     /** Options extraites de la ligne de commande ; le reste est positionnel. */
-    private record Args(List<String> positional, FsyncMode fsync, int limit, int rows, boolean help) {
+    private record Args(List<String> positional, FsyncMode fsync, int limit, int rows, boolean help,
+                        boolean unique, boolean collscan, String hint, boolean explain, boolean quiet) {
 
         static Args parse(String[] raw) {
             List<String> positional = new ArrayList<>();
@@ -88,12 +112,21 @@ public final class DocDbCli {
             int limit = 0;
             int rows = PostsXmlGenerator.DEFAULT_ROWS;
             boolean help = false;
+            boolean unique = false;
+            boolean collscan = false;
+            String hint = null;
+            boolean explain = false;
+            boolean quiet = false;
             for (int i = 0; i < raw.length; i++) {
                 String arg = raw[i];
-                String name = arg.contains("=") ? arg.substring(0, arg.indexOf('=')) : arg;
+                String name = arg.contains("=") && arg.startsWith("--") ? arg.substring(0, arg.indexOf('=')) : arg;
                 switch (name) {
                     case "-h", "--help" -> help = true;
-                    case "--fsync", "--limit", "--rows" -> {
+                    case "--unique" -> unique = true;
+                    case "--collscan" -> collscan = true;
+                    case "--explain" -> explain = true;
+                    case "--quiet" -> quiet = true;
+                    case "--fsync", "--limit", "--rows", "--hint" -> {
                         String value;
                         if (arg.contains("=")) {
                             value = arg.substring(arg.indexOf('=') + 1);
@@ -105,6 +138,7 @@ public final class DocDbCli {
                         switch (name) {
                             case "--fsync" -> fsync = FsyncMode.parse(value);
                             case "--limit" -> limit = parseInt(name, value);
+                            case "--hint" -> hint = value;
                             default -> rows = parseInt(name, value);
                         }
                     }
@@ -116,7 +150,10 @@ public final class DocDbCli {
                     }
                 }
             }
-            return new Args(List.copyOf(positional), fsync, limit, rows, help);
+            if (collscan && hint != null) {
+                throw new UsageException("--collscan et --hint s'excluent");
+            }
+            return new Args(List.copyOf(positional), fsync, limit, rows, help, unique, collscan, hint, explain, quiet);
         }
 
         private static int parseInt(String option, String value) {
@@ -141,6 +178,13 @@ public final class DocDbCli {
             if (positional.size() != count + 1) {
                 throw new UsageException("usage : " + synopsis);
             }
+        }
+
+        FindOptions findOptions() {
+            if (collscan) {
+                return FindOptions.collscan(limit);
+            }
+            return hint != null ? FindOptions.hint(hint, limit) : FindOptions.limit(limit);
         }
     }
 
@@ -182,6 +226,10 @@ public final class DocDbCli {
                     case "load" -> load(db, args);
                     case "compact" -> compact(db, args);
                     case "stats" -> stats(db, args);
+                    case "create-index" -> createIndex(db, args);
+                    case "drop-index" -> dropIndex(db, args);
+                    case "indexes" -> indexes(db, args);
+                    case "reindex" -> reindex(db, args);
                     default -> throw new UsageException("commande inconnue : " + args.command());
                 };
             }
@@ -209,22 +257,34 @@ public final class DocDbCli {
     }
 
     private int get(Database db, Args args) {
-        args.expect(2, "get <collection> <id>");
-        Result<Optional<ObjectNode>> result = db.collection(args.get(1)).findById(args.get(2));
-        printJson(result.value().orElse(null));
-        out.println(result.stats().format());
+        args.expect(2, "get <collection> <id> [--collscan | --hint <champ>] [--explain]");
+        DocumentStore store = db.collection(args.get(1));
+        Optional<ObjectNode> doc;
+        QueryStats stats;
+        if (args.collscan() || args.hint() != null) {
+            Result<List<ObjectNode>> r = store.find(Filter.eq("_id", TextNode.valueOf(args.get(2))), args.findOptions());
+            doc = r.value().stream().findFirst();
+            stats = r.stats();
+        } else {
+            Result<Optional<ObjectNode>> r = store.findById(args.get(2));
+            doc = r.value();
+            stats = r.stats();
+        }
+        printResult(args, doc.orElse(null), stats);
         return OK;
     }
 
     private int find(Database db, Args args) {
+        String synopsis = "find <collection> '<filtre json>' [--limit N] [--collscan | --hint <champ>] [--explain]";
         if (args.positional().size() == 2) {
-            args = new Args(List.of(args.get(0), args.get(1), "{}"), args.fsync(), args.limit(), args.rows(), false);
+            List<String> withFilter = List.of(args.get(0), args.get(1), "{}");
+            args = new Args(withFilter, args.fsync(), args.limit(), args.rows(), false, args.unique(), args.collscan(),
+                    args.hint(), args.explain(), args.quiet());
         }
-        args.expect(2, "find <collection> '<filtre json>' [--limit N]");
+        args.expect(2, synopsis);
         Filter filter = Filter.parse(args.get(2));
-        Result<List<ObjectNode>> result = db.collection(args.get(1)).find(filter, args.limit());
-        printJson(mapper.valueToTree(result.value()));
-        out.println(result.stats().format());
+        Result<List<ObjectNode>> result = db.collection(args.get(1)).find(filter, args.findOptions());
+        printResult(args, mapper.valueToTree(result.value()), result.stats());
         return OK;
     }
 
@@ -259,13 +319,18 @@ public final class DocDbCli {
     }
 
     private int load(Database db, Args args) throws IOException {
-        args.expect(2, "load <collection> <chemin/Posts.xml>");
+        args.expect(2, "load <collection> <Posts.xml | fichier.json>");
         DocumentStore store = db.collection(args.get(1));
-        PostsXmlLoader.LoadReport report = PostsXmlLoader.load(store, Path.of(args.get(2)),
-                StoreOptions.DEFAULT_BATCH_SIZE, out::println);
+        Path source = Path.of(args.get(2));
+        String fileName = source.getFileName().toString().toLowerCase(Locale.ROOT);
+        PostsXmlLoader.LoadReport report = fileName.endsWith(".json") || fileName.endsWith(".jsonl") || fileName.endsWith(".ndjson")
+                ? JsonLoader.load(store, source, StoreOptions.DEFAULT_BATCH_SIZE, out::println)
+                : PostsXmlLoader.load(store, source, StoreOptions.DEFAULT_BATCH_SIZE, out::println);
+        store.checkpoint(); // fusionne les journaux d'index : les lectures suivantes partent de fichiers triés
+        WriteStats written = store.writeStats();
         printJson(mapper.valueToTree(report));
-        out.printf(Locale.ROOT, "[LOAD] rows=%d time=%.3fms (%.0f docs/s)%n",
-                report.rows(), report.micros() / 1000.0, report.docsPerSecond());
+        out.printf(Locale.ROOT, "[LOAD] rows=%d time=%.3fms (%.0f docs/s) dataBytes=%d indexBytes=%d%n",
+                report.rows(), report.micros() / 1000.0, report.docsPerSecond(), written.dataBytes(), written.indexBytes());
         return OK;
     }
 
@@ -281,9 +346,49 @@ public final class DocDbCli {
     private int stats(Database db, Args args) {
         args.expect(1, "stats <collection>");
         long start = System.nanoTime();
-        CollectionStats stats = db.collection(args.get(1)).stats();
-        printJson(mapper.valueToTree(stats));
+        DocumentStore store = db.collection(args.get(1));
+        CollectionStats stats = store.stats();
+        ObjectNode node = mapper.valueToTree(stats);
+        node.set("indexes", mapper.valueToTree(store.indexes()));
+        printJson(node);
         printTiming("STATS", start);
+        return OK;
+    }
+
+    private int createIndex(Database db, Args args) {
+        args.expect(2, "create-index <collection> <champ> [--unique]");
+        DocumentStore store = db.collection(args.get(1));
+        String field = args.get(2);
+        long start = System.nanoTime();
+        boolean created = store.createIndex(field, args.unique());
+        ObjectNode node = mapper.createObjectNode().put("field", field).put("unique", args.unique()).put("created", created);
+        store.indexes().stream().filter(i -> i.field().equals(field)).findFirst()
+                .ifPresent(i -> node.put("entries", i.fileEntries()).put("fileBytes", i.fileBytes()));
+        printJson(node);
+        printTiming("INDEX", start);
+        return OK;
+    }
+
+    private int dropIndex(Database db, Args args) {
+        args.expect(2, "drop-index <collection> <champ>");
+        boolean dropped = db.collection(args.get(1)).dropIndex(args.get(2));
+        printJson(mapper.createObjectNode().put("field", args.get(2)).put("dropped", dropped));
+        return OK;
+    }
+
+    private int indexes(Database db, Args args) {
+        args.expect(1, "indexes <collection>");
+        printJson(mapper.valueToTree(db.collection(args.get(1)).indexes()));
+        return OK;
+    }
+
+    private int reindex(Database db, Args args) {
+        args.expect(1, "reindex <collection>");
+        DocumentStore store = db.collection(args.get(1));
+        long start = System.nanoTime();
+        store.reindex();
+        printJson(mapper.valueToTree(store.indexes()));
+        printTiming("REINDEX", start);
         return OK;
     }
 
@@ -301,6 +406,38 @@ public final class DocDbCli {
     }
 
     // ------------------------------------------------------------------ sortie
+
+    /** Le résultat (ou le plan avec {@code --explain}, ou rien avec {@code --quiet}), puis la ligne de mesure. */
+    private void printResult(Args args, JsonNode result, QueryStats stats) {
+        if (args.explain()) {
+            printJson(explain(stats));
+        } else if (!args.quiet()) {
+            printJson(result);
+        }
+        out.println(stats.format());
+    }
+
+    /** Le plan d'exécution, façon {@code explain("executionStats")} de MongoDB. */
+    private ObjectNode explain(QueryStats s) {
+        ObjectNode node = mapper.createObjectNode();
+        node.put("plan", s.plan());
+        if (s.index() == null) {
+            node.putNull("index");
+        } else {
+            node.put("index", s.index());
+        }
+        node.put("returned", s.returned());
+        node.put("keysExamined", s.keysExamined());
+        node.put("docsExamined", s.docsExamined());
+        node.put("bytesRead", s.bytesRead());
+        node.put("indexBytesRead", s.indexBytesRead());
+        node.put("dataBytesRead", s.bytesRead() - s.indexBytesRead());
+        node.put("filesOpened", s.filesOpened());
+        node.put("ms", BigDecimal.valueOf(s.micros()).movePointLeft(3).setScale(3, RoundingMode.HALF_UP));
+        ArrayNode considered = node.putArray("considered");
+        s.considered().forEach(considered::add);
+        return node;
+    }
 
     private ObjectNode parseObject(String text) {
         JsonNode node;

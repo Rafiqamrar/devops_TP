@@ -59,9 +59,10 @@ measure() {
   TABLE+=("$(sed -E "s/^\[([A-Z]+)\] returned=([0-9]+) bytesRead=([0-9]+) docsExamined=([0-9]+) filesOpened=([0-9]+) time=.*$/| \`$label\` | \1 | \2 | \3 | \4 | $best ms |/" <<<"$line")")
 }
 
-measure "get posts 42"                         get  posts 42
-measure "find posts '{\"OwnerUserId\":41}'"    find posts '{"OwnerUserId":41}'
-measure "find posts '{\"Score\":{\"\$gt\":100}}'" find posts '{"Score":{"$gt":100}}'
+# --collscan : depuis l'étape 2, get passe par l'index _id ; on force le parcours complet pour garder la référence
+measure "get posts 42"                         get  posts 42 --collscan
+measure "find posts '{\"OwnerUserId\":41}'"    find posts '{"OwnerUserId":41}' --collscan
+measure "find posts '{\"Score\":{\"\$gt\":100}}'" find posts '{"Score":{"$gt":100}}' --collscan
 
 echo
 echo "== Tableau (meilleur temps sur $REPEAT exécutions, JVM neuve à chaque fois)"

@@ -367,7 +367,8 @@ class FileDocumentStoreTest {
         long lines = 510;
         long fileSize = Files.size(store.dataFile());
 
-        QueryStats byId = store.findById("42").stats();
+        // sans index (forcé) : tout le fichier est lu, comme à l'étape 1
+        QueryStats byId = store.find(Filter.parse("{\"_id\":\"42\"}"), FindOptions.collscan(0)).stats();
         QueryStats filtered = store.find(Filter.parse("{\"Score\":{\"$gt\":400}}"), 0).stats();
 
         assertThat(byId.plan()).isEqualTo("COLLSCAN");
@@ -379,6 +380,15 @@ class FileDocumentStoreTest {
         assertThat(filtered.bytesRead()).isEqualTo(fileSize);
         assertThat(filtered.returned()).isEqualTo(99);
         assertThat(byId.format()).startsWith("[COLLSCAN] returned=1 bytesRead=" + fileSize + " docsExamined=510 filesOpened=1 time=");
+
+        // avec l'index primaire : une dichotomie dans _id.idx, puis une seule ligne lue
+        QueryStats indexed = store.findById("42").stats();
+        assertThat(indexed.plan()).isEqualTo("IXSCAN");
+        assertThat(indexed.index()).isEqualTo("_id");
+        assertThat(indexed.docsExamined()).isEqualTo(1);
+        assertThat(indexed.returned()).isEqualTo(1);
+        assertThat(indexed.bytesRead()).isLessThan(fileSize / 20);
+        assertThat(indexed.format()).startsWith("[IXSCAN] index=_id returned=1 bytesRead=");
     }
 
     @Test

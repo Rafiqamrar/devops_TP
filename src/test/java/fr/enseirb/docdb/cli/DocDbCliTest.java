@@ -55,7 +55,8 @@ class DocDbCliTest {
         Run get = cli("get", "posts", "42");
         assertThat(get.code()).isZero();
         assertThat(mapper.readTree(get.json()).get("Score").asInt()).isEqualTo(120);
-        assertThat(get.lastLine()).matches(STATS_LINE).contains("returned=1", "docsExamined=2");
+        assertThat(get.lastLine()).startsWith("[IXSCAN] index=_id returned=1").contains("docsExamined=1");
+        assertThat(cli("get", "posts", "42", "--collscan").lastLine()).matches(STATS_LINE).contains("returned=1", "docsExamined=2");
 
         Run find = cli("find", "posts", "{\"OwnerUserId\":41}", "--limit", "1");
         JsonNode found = mapper.readTree(find.json());
@@ -98,7 +99,46 @@ class DocDbCliTest {
         assertThat(load.code()).isZero();
         assertThat(load.out()).contains("5 posts chargés");
         assertThat(load.lastLine()).startsWith("[LOAD] rows=5");
-        assertThat(cli("get", "posts", "3").lastLine()).contains("returned=1", "docsExamined=5");
+        assertThat(cli("get", "posts", "3").lastLine()).contains("[IXSCAN]", "returned=1", "docsExamined=1");
+        assertThat(cli("get", "posts", "3", "--collscan").lastLine()).contains("[COLLSCAN]", "returned=1", "docsExamined=5");
+    }
+
+    @Test
+    void indexCommandsAndExplain() throws Exception {
+        Path books = Path.of(getClass().getResource("/books-sample.json").toURI());
+        assertThat(cli("load", "books", books.toString()).lastLine()).startsWith("[LOAD] rows=6");
+
+        Run before = cli("find", "books", "{\"pageCount\":{\"$gt\":600}}", "--explain");
+        assertThat(mapper.readTree(before.json()).get("plan").asText()).isEqualTo("COLLSCAN");
+
+        Run create = cli("create-index", "books", "pageCount");
+        assertThat(create.code()).isZero();
+        assertThat(mapper.readTree(create.json()).get("entries").asInt()).isEqualTo(6);
+        assertThat(Files.exists(dataDir.resolve("collections/books/pageCount.idx"))).isTrue();
+
+        Run explain = cli("find", "books", "{\"pageCount\":{\"$gt\":600}}", "--explain");
+        JsonNode plan = mapper.readTree(explain.json());
+        assertThat(plan.get("plan").asText()).isEqualTo("IXSCAN");
+        assertThat(plan.get("index").asText()).isEqualTo("pageCount");
+        assertThat(plan.get("returned").asInt()).isEqualTo(1);
+        assertThat(plan.get("docsExamined").asInt()).isEqualTo(1);
+        assertThat(plan.get("considered")).hasSize(2);
+        assertThat(explain.lastLine()).startsWith("[IXSCAN] index=pageCount returned=1");
+
+        Run quiet = cli("find", "books", "{\"pageCount\":{\"$gt\":600}}", "--quiet");
+        assertThat(quiet.out().strip().split("\n")).hasSize(1);
+        assertThat(cli("find", "books", "{\"pageCount\":{\"$gt\":600}}", "--collscan").lastLine()).startsWith("[COLLSCAN]");
+        assertThat(cli("find", "books", "{\"pageCount\":{\"$gte\":0}}", "--hint", "pageCount").lastLine()).startsWith("[IXSCAN]");
+
+        Run unique = cli("create-index", "books", "isbn", "--unique");
+        assertThat(unique.code()).isEqualTo(DocDbCli.ERROR);
+        assertThat(unique.err()).contains("index unique isbn", "1884777686", "18 et 20");
+
+        JsonNode list = mapper.readTree(cli("indexes", "books").out()); // JSON seul, sans ligne de mesure
+        assertThat(list).extracting(n -> n.get("field").asText()).containsExactly("_id", "pageCount");
+        assertThat(cli("reindex", "books").lastLine()).startsWith("[REINDEX]");
+        assertThat(mapper.readTree(cli("drop-index", "books", "pageCount").out()).get("dropped").asBoolean()).isTrue();
+        assertThat(cli("find", "books", "{}", "--collscan", "--hint", "x").code()).isEqualTo(DocDbCli.USAGE);
     }
 
     @Test

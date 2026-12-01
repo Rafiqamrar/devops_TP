@@ -1,0 +1,8 @@
+[
+{"_id": 1, "title": "Unlocking Android", "isbn": "1933988673", "pageCount": 416, "publishedDate": {"$date": "2009-04-01T00:00:00.000-0700"}, "status": "PUBLISH", "authors": ["W. Frank Ableson", "Charlie Collins", "Robi Sen"], "categories": ["Open Source", "Mobile"]},
+{"_id": 2, "title": "Android in Action, Second Edition", "isbn": "1935182722", "pageCount": 592, "publishedDate": {"$date": "2011-01-14T00:00:00.000-0800"}, "status": "PUBLISH", "authors": ["W. Frank Ableson", "Robi Sen"], "categories": ["Java"]},
+{"_id": 18, "title": "Distributed Application Development with PowerBuilder 6.0", "isbn": "1884777686", "pageCount": 504, "publishedDate": {"$date": "1998-06-01T00:00:00.000-0700"}, "status": "PUBLISH", "authors": ["Michael J. Barlotta"], "categories": ["PowerBuilder"]},
+{"_id": 20, "title": "Taming Jaguar", "isbn": "1884777686", "pageCount": 362, "publishedDate": {"$date": "2000-07-01T00:00:00.000-0700"}, "status": "PUBLISH", "authors": ["Michael J. Barlotta", "Jason R. Weiss"], "categories": ["PowerBuilder"]},
+{"_id": {"$oid": "53c2ae8528d75d572c06ad9d"}, "title": "XSLT Quickly", "isbn": "1930110111", "pageCount": 320, "publishedDate": {"$date": "2001-05-01T00:00:00.000-0700"}, "status": "PUBLISH", "authors": [], "categories": []},
+{"_id": {"$oid": "53c2ae8528d75d572c06ad9e"}, "title": "Windows Forms Programming with C#", "isbn": "1930110286", "pageCount": 752, "publishedDate": {"$date": "2002-03-01T00:00:00.000-0800"}, "status": "PUBLISH", "authors": [], "categories": []}
+]

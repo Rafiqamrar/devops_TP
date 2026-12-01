@@ -1,0 +1,20 @@
+# Build
+target/
+
+# Données de la base (DATA_DIR) et du bench
+data/
+data-bench/
+bench/Posts.xml
+
+# IDE
+.idea/
+*.iml
+.vscode/
+.classpath
+.project
+.settings/
+
+# OS
+.DS_Store
+
+bench/Posts-*.xml
