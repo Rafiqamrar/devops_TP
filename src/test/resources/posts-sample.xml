@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<posts>
+  <row Id="1" PostTypeId="1" AcceptedAnswerId="3" CreationDate="2010-07-19T19:12:12.510" Score="152" ViewCount="23456" Body="&lt;p&gt;How should I read a large file &amp;amp; index it?&lt;/p&gt;&#xA;" OwnerUserId="41" LastActivityDate="2021-03-01T10:00:00.000" Title="Reading a large file with NIO" Tags="&lt;java&gt;&lt;nio&gt;&lt;file-io&gt;" AnswerCount="2" CommentCount="3" ContentLicense="CC BY-SA 2.5" />
+  <row Id="2" PostTypeId="2" ParentId="1" CreationDate="2010-07-19T19:20:00.000" Score="12" Body="&lt;p&gt;Use a &lt;code&gt;FileChannel&lt;/code&gt;.&lt;/p&gt;&#xA;" OwnerUserId="7" LastActivityDate="2010-07-19T19:20:00.000" CommentCount="0" ContentLicense="CC BY-SA 2.5" />
+  <row Id="3" PostTypeId="2" ParentId="1" CreationDate="2010-07-19T19:25:43.123" Score="98" Body="&lt;p&gt;Memory-map it.&lt;/p&gt;&#xA;" OwnerUserId="41" LastActivityDate="2010-07-20T08:00:00.000" CommentCount="1" ContentLicense="CC BY-SA 2.5" />
+  <row Id="4" PostTypeId="1" CreationDate="2010-07-20T01:02:03.004" Score="-2" ViewCount="17" Body="&lt;p&gt;Why is my lock slow?&lt;/p&gt;&#xA;" LastActivityDate="2010-07-20T01:02:03.004" Title="Slow ReentrantReadWriteLock" Tags="|java|concurrency|" AnswerCount="0" CommentCount="0" ContentLicense="CC BY-SA 2.5" />
+  <row Id="5" PostTypeId="1" CreationDate="2010-07-21T12:00:00.000" Score="101" ViewCount="9000" Body="&lt;p&gt;Compaction of an append-only log?&lt;/p&gt;&#xA;" OwnerUserId="12" LastActivityDate="2010-07-22T12:00:00.000" Title="Log compaction" Tags="&lt;database&gt;" AnswerCount="0" CommentCount="2" ContentLicense="CC BY-SA 2.5" />
+</posts>
