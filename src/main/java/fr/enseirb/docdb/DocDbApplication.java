@@ -9,7 +9,7 @@ import java.util.Arrays;
 /**
  * Point d'entrée du jar ({@code java -jar target/docdb.jar}).
  * <ul>
- *   <li>{@code serve [options Spring]} : démarre Spring Boot (actuator pour l'instant, l'API REST viendra ensuite) ;</li>
+ *   <li>{@code serve [options Spring]} : démarre Spring Boot, l'API REST et l'interface web ;</li>
  *   <li>toute autre commande : la CLI, <b>sans démarrer de contexte Spring</b>, ce qui garde un démarrage rapide pour le bench.</li>
  * </ul>
  */

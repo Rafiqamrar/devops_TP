@@ -4,8 +4,14 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import fr.enseirb.docdb.engine.partition.PartitionStrategy;
 import fr.enseirb.docdb.engine.partition.PartitionedCollection;
 
+import java.io.IOException;
+import java.io.UncheckedIOException;
+import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.Comparator;
+import java.util.List;
 import java.util.Map;
+import java.util.stream.Stream;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.regex.Pattern;
 
@@ -67,6 +73,49 @@ public final class Database implements AutoCloseable {
         return collections.computeIfAbsent(name, n -> PartitionedCollection.isPartitioned(dir)
                 ? PartitionedCollection.open(n, dir, options, mapper)
                 : FileDocumentStore.open(n, dir, options, mapper));
+    }
+
+    /** Les collections présentes sur le disque, par ordre alphabétique. */
+    public List<String> collectionNames() {
+        Path root = dataDir.resolve("collections");
+        if (!Files.isDirectory(root)) {
+            return List.of();
+        }
+        try (Stream<Path> entries = Files.list(root)) {
+            return entries.filter(Files::isDirectory).map(p -> p.getFileName().toString())
+                    .filter(n -> COLLECTION_NAME.matcher(n).matches()).sorted().toList();
+        } catch (IOException e) {
+            throw new UncheckedIOException(e);
+        }
+    }
+
+    /** {@code true} si la collection existe sur le disque (sans la créer). */
+    public boolean exists(String name) {
+        return Files.isDirectory(collectionDir(name));
+    }
+
+    /** Ferme et supprime une collection et tous ses fichiers. {@code false} si elle n'existe pas. */
+    public boolean drop(String name) {
+        Path dir = collectionDir(name);
+        DocumentStore open = collections.remove(name);
+        if (open != null) {
+            open.close();
+        }
+        if (!Files.isDirectory(dir)) {
+            return false;
+        }
+        try (Stream<Path> files = Files.walk(dir)) {
+            for (Path f : files.sorted(Comparator.reverseOrder()).toList()) {
+                Files.delete(f);
+            }
+        } catch (IOException e) {
+            throw new DocDbException("suppression impossible de la collection " + name, e);
+        }
+        return true;
+    }
+
+    public StoreOptions options() {
+        return options;
     }
 
     /** Crée une collection partitionnée vide. Refuse un nom déjà utilisé. */

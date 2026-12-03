@@ -1,0 +1,54 @@
+<div class="layout">
+  <aside class="sidebar">
+    <a routerLink="/" class="brand">
+      <span class="logo" aria-hidden="true">◆</span>
+      <span>DocDB</span>
+    </a>
+
+    <nav class="nav">
+      <a routerLink="/" routerLinkActive="active" [routerLinkActiveOptions]="{ exact: true }">Tableau de bord</a>
+      <a routerLink="/collections" routerLinkActive="active" [routerLinkActiveOptions]="{ exact: true }">Collections</a>
+      <a routerLink="/cluster" routerLinkActive="active">Cluster</a>
+      <a routerLink="/api" routerLinkActive="active">API</a>
+    </nav>
+
+    <div class="side-title">Collections</div>
+    <nav class="nav side-collections">
+      @for (c of store.list(); track c.name) {
+        <a [routerLink]="['/collections', c.name]" routerLinkActive="active">
+          <span class="side-name">{{ c.name }}</span>
+          @if (c.partitioned) {
+            <span class="badge badge-info" title="partitionnée">{{ c.partitioning?.strategy }}</span>
+          }
+        </a>
+      } @empty {
+        <span class="muted side-empty">aucune collection</span>
+      }
+    </nav>
+  </aside>
+
+  <div class="main">
+    <header class="topbar">
+      <span class="dot" [class.up]="health() === 'UP'" [class.down]="health() === 'DOWN'"></span>
+      <span>{{ health() === 'UP' ? 'en ligne' : health() === 'DOWN' ? 'hors ligne' : 'connexion…' }}</span>
+      @if (node(); as n) {
+        <span class="muted">nœud <strong class="mono">{{ n.nodeId }}</strong></span>
+        <span class="badge">{{ n.role }}</span>
+        <span class="muted">v{{ n.version }}</span>
+      }
+      @if (api.baseUrl()) {
+        <span class="badge badge-warn" title="les requêtes partent vers ce nœud">cible : {{ api.baseUrl() }}</span>
+      }
+    </header>
+
+    <main class="content">
+      <router-outlet />
+    </main>
+  </div>
+</div>
+
+<div class="toasts" aria-live="polite">
+  @for (t of toasts.toasts(); track t.id) {
+    <div class="toast" [class]="'toast toast-' + t.kind" (click)="toasts.dismiss(t.id)">{{ t.text }}</div>
+  }
+</div>

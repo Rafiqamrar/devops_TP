@@ -13,7 +13,9 @@ Ce dépôt contient :
   requêtes sont mesurées avec et sans index ([Étape 2 : index](#étape-2--index)) ;
 - l'**étape 3** : le **partitionnement** d'une collection en plusieurs fichiers selon une clé (hachage, plage ou valeur),
   le *partition pruning*, le *scatter-gather* en parallèle, un index global `_id → partition` et le déplacement d'un
-  document dont la clé change ([Étape 3 : partitionnement](#étape-3--partitionnement)).
+  document dont la clé change ([Étape 3 : partitionnement](#étape-3--partitionnement)) ;
+- l'**API REST** de la spec et une **interface web en Angular** pour gérer et manipuler la base
+  ([API REST et interface web](#api-rest-et-interface-web)).
 
 Stack : Java 21, Spring Boot 3.5, Maven (wrapper `./mvnw`). Données de test : posts Stack Exchange (`Posts.xml`).
 
@@ -26,8 +28,9 @@ Stack : Java 21, Spring Boot 3.5, Maven (wrapper `./mvnw`). Données de test : p
 | ✅ | lire et écrire des fichiers (`java.nio`) | `FileChannel` en APPEND pour écrire, `FileChannel` + flux compté pour lire |
 | ✅ | bibliothèque standard Java | StAX pour le XML, `CRC32`, `ReentrantReadWriteLock`, `System.Logger` |
 | ✅ | Jackson pour le JSON | seule dépendance du moteur (`ObjectNode`) |
-| ✅ | Spring Web pour l'API | mode `serve` (actuator pour l'instant). **Aucun import Spring dans `engine`**, vérifié par `EngineIsolationTest` |
-| ✅ | JUnit 5 / AssertJ | 85 tests, `@TempDir` |
+| ✅ | Spring Web pour l'API | mode `serve` : l'API REST (`api/`) et l'interface web. **Aucun import Spring dans `engine`**, vérifié par `EngineIsolationTest` |
+| ✅ | ce qui est autour de la base | interface web en Angular 21 (`frontend/`) : elle n'appelle que l'API REST |
+| ✅ | JUnit 5 / AssertJ, MockMvc | 90 tests, `@TempDir` |
 | ❌ | bases existantes (H2, SQLite, RocksDB, MapDB, Redis, MongoDB…) | aucune |
 | ❌ | Spring Data / JPA / Hibernate | aucun |
 | ❌ | bibliothèques qui stockent, indexent ou interrogent à notre place (Lucene, Chronicle Map, Parquet, Arrow…) | aucune |
@@ -70,8 +73,9 @@ src/main/java/fr/enseirb/docdb/
 ├── cli/DocDbCli              les commandes
 ├── bench/                    PostsXmlLoader (StAX → insertMany), PostsXmlGenerator (Posts.xml synthétique),
 │                             JsonLoader (tableau JSON ou JSON Lines, MongoDB Extended JSON)
-├── cluster/                  (réplication, plus tard)
-└── api/                      (API REST, plus tard)
+├── cluster/                  (réplication, étape 5)
+└── api/                      l'API REST (Spring Web) : DocumentController, CollectionController, NodeController
+frontend/                     l'interface web (Angular 21), voir frontend/README.md
 bench/step1.sh                script du bench de l'étape 1 (sans index)
 bench/step2.sh                script du bench de l'étape 2 (avec et sans index, coût des écritures)
 bench/step3.sh                script du bench de l'étape 3 (un fichier contre 8 partitions, plage annuelle)
@@ -82,7 +86,7 @@ bench/step3.sh                script du bench de l'étape 3 (un fichier contre 8
 Prérequis : JDK 21 (le wrapper télécharge Maven tout seul).
 
 ```bash
-./mvnw verify          # compile, lance les 85 tests, produit target/docdb.jar
+./mvnw verify          # compile, lance les 90 tests, produit target/docdb.jar
 ```
 
 Le jar est un jar exécutable Spring Boot : `target/docdb.jar`.
@@ -119,7 +123,7 @@ Le répertoire de données vient de la variable **`DATA_DIR`** (défaut `./data`
 | `create-collection <collection> --partition-key <champ> [--strategy hash\|range\|value] [--partitions N] [--bounds …]` | crée une collection partitionnée vide (défaut : hachage en 8 partitions) |
 | `partitions <collection>` | documents et taille de chaque partition, écart entre la plus grosse et la plus petite |
 | `gen-posts <chemin/Posts.xml> [--rows N]` | *(en plus)* génère un `Posts.xml` synthétique, 59 000 lignes par défaut |
-| `serve` | démarre Spring Boot (port 8080 ou `$PORT`, `GET /actuator/health`) |
+| `serve` | démarre le serveur : API REST et interface web sur le port 8080 (ou `$PORT`) |
 
 Options :
 
@@ -806,9 +810,90 @@ le plus actif (865 posts) reste entier dans sa partition.
 - **Coût en écriture** : l'index global double les écritures (une entrée par document, dans sa propre collection) et
   chaque partition maintient son index `_id` : le chargement passe de 2,7 s à 6,4 s.
 
+## API REST et interface web
+
+### Lancer le serveur
+
+```bash
+./mvnw -q -DskipTests package
+java -jar target/docdb.jar serve           # API REST et interface sur http://localhost:8080
+```
+
+| Variable | Rôle | Défaut |
+|---|---|---|
+| `DATA_DIR` | répertoire des données | `./data` |
+| `PORT` | port HTTP | `8080` |
+| `NODE_ID` | identité du nœud (un pod Kubernetes par nœud à l'étape 6) | le nom de la machine |
+| `DOCDB_FSYNC` | `always` ou `batch` | `always` |
+| `DOCDB_UI_DIR` | dossier de l'interface construite | `frontend/dist/docdb-ui/browser` |
+| `DOCDB_CORS_ORIGINS` | origines autorisées à appeler l'API depuis un navigateur | `http://localhost:4200` |
+
+À l'arrêt (Ctrl+C, SIGTERM de Docker ou Kubernetes), Spring ferme la base proprement : les derniers journaux sont
+forcés sur le disque. Ne lancez pas la CLI sur le `DATA_DIR` d'un serveur en marche : il n'y a qu'un écrivain par
+collection.
+
+### Les routes
+
+Le contrat de la spec, plus l'administration dont l'interface a besoin. Les erreurs ont un corps
+`{"status", "error", "message"}` : **400** requête invalide, **404** collection ou document inconnu, **409** `_id` ou
+collection déjà présents, violation d'un index unique.
+
+| Méthode | Route | Rôle |
+|---|---|---|
+| POST | `/collections/{c}/docs` | insérer un document, ou un tableau (`insertMany`) → 201 |
+| GET | `/collections/{c}/docs?limit=&skip=` | parcourir les documents |
+| GET | `/collections/{c}/docs/{id}` | lire par `_id` (`?explain=true` : avec le plan) |
+| PUT / PATCH | `/collections/{c}/docs/{id}` | remplacer / modifier certains champs (`$set`) |
+| DELETE | `/collections/{c}/docs/{id}` | supprimer |
+| POST | `/collections/{c}/find` | `{"filter":{"OwnerUserId":41}, "limit":10, "skip":0, "hint":"OwnerUserId", "collscan":false}` |
+| POST | `/collections/{c}/find?explain=true` | plan d'exécution : plan, index, partitions, octets lus, documents examinés |
+| GET / POST | `/collections` | lister / créer une collection (`{"name", "partitioning": {"strategy","key","partitions","bounds"}}`) |
+| GET | `/collections/{c}/stats` | statistiques, index et partitions |
+| DELETE | `/collections/{c}` | supprimer une collection |
+| GET / POST | `/collections/{c}/indexes` | lister / créer un index (`{"field","unique"}`) |
+| DELETE | `/collections/{c}/indexes/{field}` | supprimer un index |
+| GET | `/collections/{c}/partitions` | répartition des documents |
+| POST | `/collections/{c}/compact`, `/reindex` | compaction, reconstruction des index |
+| POST | `/collections/{c}/import` | importer un fichier (multipart `file`) : `.json`, `.jsonl`, `Posts.xml` |
+| GET | `/node`, `/cluster` | identité du nœud et fonctionnalités ; topologie du cluster |
+| GET | `/actuator/health/liveness`, `/readiness` | sondes Kubernetes |
+
+```bash
+curl -X POST localhost:8080/collections/posts/docs -H 'Content-Type: application/json' -d '{"_id":"1","OwnerUserId":41}'
+curl -X POST 'localhost:8080/collections/posts/find?explain=true' -H 'Content-Type: application/json' -d '{"filter":{"OwnerUserId":41}}'
+curl -F file=@test_data/books.json localhost:8080/collections/books/import
+```
+
+### L'interface (Angular)
+
+Dans `frontend/` (détails dans `frontend/README.md`). Construite avec `npm run build`, elle est servie par Spring sur
+http://localhost:8080/ ; en développement, `npm start` la sert sur http://localhost:4200 avec un proxy vers l'API.
+
+```bash
+cd frontend && npm install && npm run build && cd ..
+java -jar target/docdb.jar serve           # puis ouvrir http://localhost:8080
+```
+
+| Écran | Ce qu'on y fait |
+|---|---|
+| **Tableau de bord** | le nœud (identité, rôle, version, `fsync`), le cluster, les collections avec leurs documents, leur taille, leurs index et partitions |
+| **Collections** | lister, créer (un fichier, ou partitionnée en hachage, plage ou valeur), supprimer |
+| **Collection › Documents** | parcourir page par page, lire par `_id` (avec le plan), insérer (un objet ou un lot), modifier, supprimer |
+| **Collection › Requête & explain** | écrire un filtre, choisir le plan (auto, COLLSCAN forcé, index forcé), voir le plan, et **comparer avec / sans index** en un clic (÷ octets, ÷ documents, ÷ temps) |
+| **Collection › Index** | les index (primaire, secondaire, unique, multikey, entrées, journal, taille), créer, supprimer, `reindex` |
+| **Collection › Partitions** | la répartition des documents en barres, l'écart entre partitions, ce que la stratégie permet d'écarter |
+| **Collection › Maintenance** | lignes mortes et corrompues, compaction, import d'un fichier (`books.json`, `Posts.xml`), suppression |
+| **Cluster** | la topologie et les nœuds, et le choix du nœud interrogé |
+| **API** | la liste des routes, avec des exemples `curl` |
+
+**Prête pour la suite.** L'interface ne suppose pas qu'il n'y a qu'un nœud. `GET /node` annonce les fonctionnalités du
+nœud et `GET /cluster` la topologie (`standalone` aujourd'hui). À l'étape 5, la réplication remplira le rôle (leader,
+follower), le LSN de chaque nœud et le write concern : la page Cluster les affiche déjà. Le nœud interrogé se choisit
+dans cette même page, ce qui servira à lire sur un follower ou à viser un pod Kubernetes.
+
 ## Tests
 
-`./mvnw verify` lance 85 tests (JUnit 5 + AssertJ, `@TempDir`) :
+`./mvnw verify` lance 90 tests (JUnit 5 + AssertJ, `@TempDir`) :
 
 | # | Exigence | Test |
 |---|---|---|
@@ -855,6 +940,10 @@ le plus actif (865 posts) reste entier dans sa partition.
 | index créés dans toutes les partitions, y compris les nouvelles ; index unique refusé | `indexesAreCreatedInEveryPartitionIncludingNewOnes` |
 | MurmurHash3 conforme à la référence ; clés et stratégies invalides refusées | `murmur3MatchesTheReferenceImplementation`, `invalidKeysAndStrategiesAreRejected` |
 
+API REST (`ApiTest`, MockMvc) : CRUD et codes 201 / 404 / 409, insertion en lot, `find` avec `skip`/`limit` et
+`explain`, index (409 sur un index unique impossible), requêtes invalides (400), collections partitionnées, import d'un
+fichier, `/node`, `/cluster` et sonde `readiness`.
+
 ## Limites connues
 
 - **Clé tronquée à 15 octets** : des chaînes qui partagent leurs 15 premiers octets ont la même clé. Les 32 ObjectId de
@@ -877,10 +966,15 @@ le plus actif (865 posts) reste entier dans sa partition.
 - `find` garde en mémoire les documents qui correspondent (pas les autres). `compact` garde une entrée par `_id`.
 - Filtres : pas de `$or`, `$and` explicite, `$nin`, `$exists`, `$regex`, ni de tri ou de projection. Update : seulement
   `$set`.
+- **API sans authentification** pour l'instant (l'en-tête `X-Cluster-Token` protégera l'API interne à l'étape 5).
 - Le temps affiché mesure la requête dans une JVM **froide** (une JVM par commande CLI). `bytesRead`, `docsExamined`,
   `keysExamined` et les octets écrits sont exacts et reproductibles, ce sont les métriques à comparer.
 - Les mesures du tableau viennent d'un `Posts.xml` **synthétique**. La ligne « vrai dump » reste à remplir.
 
 ## Suite
 
-- **Réplication / cluster** (`cluster`, résolution de conflits par `_v`), **API REST** (`api`), Docker, Kubernetes.
+- **Étape 4** : image Docker (multi-stage, l'interface construite incluse, données dans un volume), `docker-compose`
+  à 3 nœuds, CI GitHub Actions.
+- **Étape 5** : réplication (`cluster`, API interne `/internal/**`, LSN, write concern, résolution des conflits par
+  `_v`) ; `/cluster` et la page Cluster de l'interface afficheront les nœuds.
+- **Étape 6** : Kubernetes (StatefulSet, un volume par pod, sondes `liveness`/`readiness` déjà exposées).

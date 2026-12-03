@@ -1,0 +1,93 @@
+<div class="page">
+  <div class="page-head">
+    <h1>Collections</h1>
+  </div>
+
+  <section class="card">
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr><th>Nom</th><th>Organisation</th><th>Clé de partition</th><th></th></tr>
+        </thead>
+        <tbody>
+          @for (c of store.list(); track c.name) {
+            <tr>
+              <td><a [routerLink]="['/collections', c.name]"><strong>{{ c.name }}</strong></a></td>
+              <td>
+                @if (c.partitioned) {
+                  <span class="badge badge-info">{{ c.strategy }}</span>
+                } @else {
+                  <span class="badge">un fichier (data.jsonl)</span>
+                }
+              </td>
+              <td class="mono">{{ c.partitioning?.key ?? '—' }}</td>
+              <td class="num">
+                <a class="btn btn-sm" [routerLink]="['/collections', c.name]">Ouvrir</a>
+                <button class="btn btn-sm btn-danger" (click)="drop(c.name)">Supprimer</button>
+              </td>
+            </tr>
+          } @empty {
+            <tr><td colspan="4" class="empty">Aucune collection pour l'instant.</td></tr>
+          }
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+  <section class="card">
+    <h2>Nouvelle collection</h2>
+    <form class="stack" (ngSubmit)="create()">
+      <div class="row">
+        <label>Nom
+          <input type="text" name="name" [(ngModel)]="name" required pattern="[A-Za-z0-9_-]{1,64}" placeholder="posts" />
+        </label>
+      </div>
+
+      <div class="row">
+        <label class="inline"><input type="radio" name="kind" [value]="false" [(ngModel)]="partitioned" /> Un seul fichier</label>
+        <label class="inline"><input type="radio" name="kind" [value]="true" [(ngModel)]="partitioned" /> Partitionnée</label>
+      </div>
+
+      @if (partitioned) {
+        <fieldset class="stack">
+          <legend>Partitionnement</legend>
+          <div class="row">
+            <label>Stratégie
+              <select name="strategy" [(ngModel)]="strategy">
+                <option value="hash">hachage : murmur3(clé) mod N</option>
+                <option value="range">plage : bornes triées</option>
+                <option value="value">valeur : une partition par valeur</option>
+              </select>
+            </label>
+            <label>Clé de partition
+              <input type="text" name="key" [(ngModel)]="key" required placeholder="OwnerUserId" />
+            </label>
+            @if (strategy === 'hash') {
+              <label>Partitions
+                <input type="number" name="partitions" [(ngModel)]="partitions" min="1" max="1000" />
+              </label>
+            }
+            @if (strategy === 'range') {
+              <label>Bornes
+                <input type="text" name="bounds" [(ngModel)]="bounds" placeholder="2011,2012,2013  ou  [0,100,1000]" />
+              </label>
+            }
+          </div>
+          <p class="muted"><small>
+            @switch (strategy) {
+              @case ('hash') { Répartition équilibrée ; une requête sur la clé ne lit qu'une partition, une plage les lit toutes. }
+              @case ('range') { Chaque partition couvre un intervalle [borne, borne suivante[ ; une plage ne lit que ses partitions. Des chaînes séparées par des virgules, ou un tableau JSON pour des nombres. }
+              @case ('value') { Une partition par valeur (v_1, v_2…) : lisible mais souvent déséquilibré. }
+            }
+            Les documents sans la clé vont dans <code>p_null</code>.
+          </small></p>
+        </fieldset>
+      }
+
+      <div class="row">
+        <button class="btn btn-primary" type="submit" [disabled]="busy() || !name.trim()">Créer</button>
+        <span class="muted"><small>Une collection simple est aussi créée automatiquement au premier insert.</small></span>
+      </div>
+    </form>
+  </section>
+</div>

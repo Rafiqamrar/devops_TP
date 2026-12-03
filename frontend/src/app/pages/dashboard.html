@@ -1,0 +1,116 @@
+<div class="page">
+  <div class="page-head">
+    <h1>Tableau de bord</h1>
+    <div class="actions">
+      <button class="btn" (click)="load()" [disabled]="loading()">Actualiser</button>
+      <a class="btn btn-primary" routerLink="/collections">Gérer les collections</a>
+    </div>
+  </div>
+
+  @if (offline()) {
+    <div class="notice warn">
+      Le serveur ne répond pas. Lancez-le avec <code>java -jar target/docdb.jar serve</code>, puis actualisez.
+    </div>
+  }
+
+  <div class="grid">
+    <section class="card">
+      <h2>Nœud</h2>
+      @if (node(); as n) {
+        <dl class="kv">
+          <dt>Identifiant</dt><dd class="mono">{{ n.nodeId }}</dd>
+          <dt>Rôle</dt><dd><span class="badge">{{ n.role }}</span></dd>
+          <dt>Version</dt><dd>{{ n.version }}</dd>
+          <dt>Démarré depuis</dt><dd>{{ n.uptimeMs | uptime }}</dd>
+          <dt>fsync</dt><dd>{{ n.fsync }}</dd>
+          <dt>Données</dt><dd class="mono">{{ n.dataDir }}</dd>
+        </dl>
+      } @else {
+        <p class="muted">…</p>
+      }
+    </section>
+
+    <section class="card">
+      <h2>Cluster</h2>
+      @if (cluster(); as c) {
+        <dl class="kv">
+          <dt>Mode</dt><dd><span class="badge badge-accent">{{ c.mode }}</span></dd>
+          <dt>Nœuds</dt><dd>{{ c.nodes.length }}</dd>
+          <dt>Leader</dt><dd class="mono">{{ c.leader ?? '—' }}</dd>
+          <dt>Write concern</dt><dd>{{ c.writeConcern ?? '—' }}</dd>
+        </dl>
+        @if (c.mode === 'standalone') {
+          <p class="muted"><small>Un seul nœud. La réplication (étape 5) et Kubernetes (étape 6) s'afficheront ici.</small></p>
+        }
+        <a routerLink="/cluster">Voir le cluster →</a>
+      }
+    </section>
+
+    <section class="card">
+      <h2>Données</h2>
+      <div class="row">
+        <div class="stack"><span class="muted">Collections</span><span class="big-number">{{ store.list().length }}</span></div>
+        <div class="spacer"></div>
+        <div class="stack"><span class="muted">Documents</span><span class="big-number">{{ totals().docs | num }}</span></div>
+        <div class="spacer"></div>
+        <div class="stack"><span class="muted">Sur disque</span><span class="big-number">{{ totals().bytes | bytes }}</span></div>
+      </div>
+      @if (node(); as n) {
+        <div class="chips" style="margin-top: 12px">
+          @for (f of n.features; track f) {
+            <span class="chip">{{ f }}</span>
+          }
+        </div>
+      }
+    </section>
+  </div>
+
+  <section class="card">
+    <div class="card-head">
+      <h2>Collections</h2>
+    </div>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>Nom</th>
+            <th>Organisation</th>
+            <th class="num">Documents</th>
+            <th class="num">data.jsonl</th>
+            <th class="num">Lignes mortes</th>
+            <th class="num">Index</th>
+            <th class="num">Partitions</th>
+          </tr>
+        </thead>
+        <tbody>
+          @for (c of store.list(); track c.name) {
+            @let d = details()[c.name];
+            <tr>
+              <td><a [routerLink]="['/collections', c.name]"><strong>{{ c.name }}</strong></a></td>
+              <td>
+                @if (c.partitioned) {
+                  <span class="badge badge-info">{{ c.strategy }}</span>
+                } @else {
+                  <span class="badge">un fichier</span>
+                }
+              </td>
+              @if (d) {
+                <td class="num">{{ d.stats.liveDocs | num }}</td>
+                <td class="num">{{ d.stats.fileSizeBytes | bytes }}</td>
+                <td class="num">{{ d.stats.deadLines | num }}</td>
+                <td class="num">{{ d.indexes.length }}</td>
+                <td class="num">{{ c.partitioned ? d.partitions.length : '—' }}</td>
+              } @else {
+                <td class="num muted" colspan="5">chargement…</td>
+              }
+            </tr>
+          } @empty {
+            <tr><td colspan="7" class="empty">
+              Aucune collection. <a routerLink="/collections">Créez-en une</a> ou importez <code>test_data/books.json</code>.
+            </td></tr>
+          }
+        </tbody>
+      </table>
+    </div>
+  </section>
+</div>
